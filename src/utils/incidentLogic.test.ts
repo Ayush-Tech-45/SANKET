@@ -129,3 +129,148 @@ test('filterReports and filterAlerts match search query and status/severity filt
 
   assert.equal(formatDuration(84), '01:24');
 });
+
+
+function makePayload(overrides: Partial<import('../types/sanket').ComposerPayload> = {}): import('../types/sanket').ComposerPayload {
+  return {
+    text: '',
+    additionalNotes: '',
+    location: 'Bhopal, Madhya Pradesh',
+    category: 'flooding',
+    preferredLanguage: 'en',
+    autoDetectLanguage: true,
+    images: [],
+    audio: null,
+    video: null,
+    ...overrides,
+  };
+}
+
+test('UI labels fall back safely to English for an untranslated language', () => {
+  assert.equal(getUiLabels('fr').heroHeadline, getUiLabels('en').heroHeadline);
+  assert.equal(getUiLabels('hi').reportCta, 'घटना की रिपोर्ट करें');
+});
+
+test('language lookup has a safe fallback and RTL is only enabled for RTL catalogue entries', () => {
+  assert.equal(getLanguageOption('not-a-language').code, LANGUAGE_CATALOGUE[0].code);
+  assert.equal(isRtlLanguage('ar'), true);
+  assert.equal(isRtlLanguage('en'), false);
+});
+
+test('category labels provide a readable fallback for unknown values', () => {
+  assert.equal(getCategoryLabel('flooding'), 'Flooding & Waterlogging');
+  assert.equal(getCategoryLabel('unknown' as never), 'Community Incident');
+});
+
+test('duration formatting handles zero, fractions, negative values and long recordings', () => {
+  assert.equal(formatDuration(0), '00:00');
+  assert.equal(formatDuration(84.9), '01:24');
+  assert.equal(formatDuration(-5), '00:00');
+  assert.equal(formatDuration(3661), '61:01');
+});
+
+test('incident IDs are deterministic and zero-pad sequence numbers', () => {
+  assert.equal(generateIncidentId(7, new Date('2026-12-07T12:00:00Z')), 'SNK-2026-0007');
+  assert.equal(generateIncidentId(12345, new Date('2026-12-07T12:00:00Z')), 'SNK-2026-12345');
+});
+
+test('composer validation accepts each supported input mode independently', () => {
+  const audio = {
+    name: 'report.webm', durationSec: 8, url: 'blob:audio', mimeType: 'audio/webm',
+    source: 'recorded' as const,
+  };
+  const image = {
+    id: 'img-1', name: 'scene.jpg', sizeBytes: 100, url: 'blob:image', mimeType: 'image/jpeg',
+  };
+  const video = {
+    name: 'scene.mp4', sizeBytes: 1000, durationSec: 12, url: 'blob:video',
+    mimeType: 'video/mp4', source: 'uploaded' as const,
+  };
+
+  assert.equal(validateComposerInput(makePayload({ audio })).valid, true);
+  assert.equal(validateComposerInput(makePayload({ images: [image] })).valid, true);
+  assert.equal(validateComposerInput(makePayload({ video })).valid, true);
+  assert.equal(validateComposerInput(makePayload({ text: 'Help!' })).valid, true);
+});
+
+test('composer validation rejects text shorter than five characters when no media exists', () => {
+  const result = validateComposerInput(makePayload({ text: 'Help' }));
+  assert.equal(result.valid, false);
+  assert.match(result.error || '', /at least 5 characters/i);
+});
+
+test('report filters combine status, category and case-insensitive search', () => {
+  const first = INITIAL_REPORTS[0];
+  const result = filterReports(
+    INITIAL_REPORTS,
+    first.id.toLowerCase(),
+    first.status,
+    first.category,
+  );
+  assert.ok(result.some((report) => report.id === first.id));
+  assert.ok(result.every((report) => report.status === first.status));
+  assert.ok(result.every((report) => report.category === first.category));
+  assert.equal(filterReports(INITIAL_REPORTS, 'no-such-report-xyz', 'All', 'All').length, 0);
+});
+
+test('alert filters combine severity and case-insensitive source/location search', () => {
+  const first = INITIAL_ALERTS[0];
+  const result = filterAlerts(INITIAL_ALERTS, first.source.toLowerCase(), first.severity);
+  assert.ok(result.some((alert) => alert.id === first.id));
+  assert.ok(result.every((alert) => alert.severity === first.severity));
+  assert.equal(filterAlerts(INITIAL_ALERTS, 'no-such-alert-xyz', 'All').length, 0);
+});
+
+test('simulated multimodal analysis preserves voice, image and video evidence metadata', () => {
+  const payload = makePayload({
+    text: 'पानी तेजी से बढ़ रहा है और सड़क बंद है।',
+    preferredLanguage: 'hi',
+    audio: {
+      name: 'voice.webm', durationSec: 9, url: 'blob:audio', mimeType: 'audio/webm',
+      source: 'recorded', sampleTranscriptHint: 'पानी तेजी से बढ़ रहा है',
+    },
+    images: [{
+      id: 'img-1', name: 'road.jpg', sizeBytes: 2048, url: 'blob:image', mimeType: 'image/jpeg',
+    }],
+    video: {
+      name: 'flood.mp4', sizeBytes: 4096, durationSec: 20, url: 'blob:video',
+      mimeType: 'video/mp4', source: 'uploaded',
+    },
+  });
+
+  const analysis = buildSimulatedAnalysis(payload, 88, []);
+  assert.equal(analysis.detectedLanguage, 'hi');
+  assert.equal(analysis.userLanguageResult.languageCode, 'hi');
+  assert.equal(analysis.englishResult.languageCode, 'en');
+  assert.equal(analysis.userInputs.hasVoice, true);
+  assert.equal(analysis.userInputs.images.length, 1);
+  assert.equal(analysis.userInputs.video?.name, 'flood.mp4');
+  assert.equal(analysis.evidence.voiceTranscript?.durationSec, 9);
+  assert.equal(analysis.evidence.videoObservations?.durationSec, 20);
+  assert.equal(analysis.evidence.imageObservations.length, 1);
+});
+
+test('simulation never upgrades AI inference to independently verified information', () => {
+  const analysis = buildSimulatedAnalysis(
+    makePayload({ text: 'Water is rising near the road.' }),
+    89,
+    [],
+  );
+  const inference = analysis.verification.find((item) => item.basis === 'AI Inference');
+  assert.ok(inference);
+  assert.equal(inference.state, 'Unverified');
+  assert.match(inference.detail, /not independently verified/i);
+});
+
+test('plain-text export contains mode, both evidence and verification sections', () => {
+  const analysis = buildSimulatedAnalysis(
+    makePayload({ text: 'Water is rising near the road.' }),
+    90,
+    [],
+  );
+  const report = formatPlainTextReport(analysis, 'user');
+  assert.match(report, /Prototype Simulation/);
+  assert.match(report, /INFORMATION VERIFICATION/);
+  assert.match(report, /RECOMMENDED ACTIONS/);
+  assert.match(report, /SNK-2026-0090/);
+});
