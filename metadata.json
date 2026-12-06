@@ -1,0 +1,6 @@
+{
+  "name": "SANKET",
+  "description": "Every Voice Matters. Every Language Counts. A multimodal intelligence platform bridging human intent and real-world response.",
+  "requestFramePermissions": ["microphone", "camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

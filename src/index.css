@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --bg-sand: #F3F0E8;
+    --brand-forest: #35483D;
+    --secondary-sage: #A6B5A0;
+    --accent-terracotta: #C77B5B;
+    --surface-cream: #FAF9F5;
+    --text-charcoal: #292D29;
+    --border-neutral: #DEDCD2;
+  }
+
+  html {
+    background-color: #F3F0E8;
+    color: #292D29;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    background-color: #F3F0E8;
+    color: #292D29;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: 'Manrope', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+}
+
+.font-mono-tabular {
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes sanket-breathe {
+  0%, 100% {
+    transform: translateY(0px) scale(1);
+    opacity: 0.92;
+  }
+  50% {
+    transform: translateY(-2.5px) scale(1.02);
+    opacity: 1;
+  }
+}
+
+@keyframes sanket-ripple {
+  0%, 100% {
+    transform: scale(0.985);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.025);
+    opacity: 1;
+  }
+}
+
+.animate-sanket-breathe {
+  animation: sanket-breathe 6.5s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.animate-sanket-ripple {
+  animation: sanket-ripple 5.2s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
