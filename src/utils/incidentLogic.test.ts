@@ -9,6 +9,8 @@ import {
   formatPlainTextReport,
   generateIncidentId,
   getLanguageOption,
+  getUiLabels,
+  getCategoryLabel,
   isRtlLanguage,
   validateComposerInput,
 } from './incidentLogic';
