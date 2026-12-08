@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ExternalLink,
@@ -29,6 +29,15 @@ export function ExploreAlertsView({
 
   const filtered = filterAlerts(alerts, query, severityFilter);
   const isRtl = isRtlLanguage(interfaceLanguage);
+
+  useEffect(() => {
+    if (!selectedAlert) return;
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedAlert(null);
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [selectedAlert]);
 
   const severityStyle = (sev: OfficialAlert['severity']) => {
     if (sev === 'Critical') return 'text-[#B42318]';
@@ -216,6 +225,9 @@ export function ExploreAlertsView({
           role="dialog"
           aria-modal="true"
           aria-labelledby="bulletin-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSelectedAlert(null);
+          }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-[#292D29]/40 p-4 backdrop-blur-[2px]"
         >
           <div className="w-full max-w-lg rounded-xl border border-[#DEDCD2] bg-[#FAF9F5] p-6">

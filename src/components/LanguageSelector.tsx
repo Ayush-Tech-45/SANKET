@@ -8,6 +8,7 @@ interface LanguageSelectorProps {
   value: SupportedLanguage;
   onChange: (code: SupportedLanguage) => void;
   variant?: 'compact' | 'field';
+  mode?: 'interface' | 'ai';
   label?: string;
   showCapabilityMeta?: boolean;
   align?: 'left' | 'right';
@@ -17,6 +18,7 @@ export function LanguageSelector({
   value,
   onChange,
   variant = 'field',
+  mode = 'ai',
   label = 'Language',
   showCapabilityMeta = true,
   align = 'left',
@@ -118,11 +120,15 @@ export function LanguageSelector({
                 isSelected ? 'text-[#FAF9F5]/75' : 'text-[#292D29]/55'
               }`}
             >
-              {lang.supportTier.speechToTextVerified && lang.supportTier.videoSpeechVerified
-                ? 'Text · Voice & Video speech supported'
-                : lang.supportTier.speechToTextVerified
-                  ? 'Text · Voice supported · Video speech experimental'
-                  : 'Text & translation · Voice/video recognition experimental'}
+              {mode === 'interface'
+                ? lang.supportTier.uiLocalized
+                  ? `UI localized${lang.rtl ? ' · RTL layout' : ''}`
+                  : `UI English fallback${lang.rtl ? ' · RTL layout' : ''}`
+                : lang.supportTier.speechToTextVerified && lang.supportTier.videoSpeechVerified
+                  ? 'Text · Voice & Video speech supported'
+                  : lang.supportTier.speechToTextVerified
+                    ? 'Text · Voice supported · Video speech experimental'
+                    : 'Text & translation · Voice/video recognition experimental'}
             </p>
           )}
         </div>
@@ -156,16 +162,22 @@ export function LanguageSelector({
           type="button"
           aria-haspopup="listbox"
           aria-expanded={open}
-          aria-label={`${label}: ${selected.nativeName} (${selected.englishName})`}
+          aria-label={`${label}: ${
+            selected.nativeName === selected.englishName
+              ? selected.englishName
+              : `${selected.nativeName} (${selected.englishName})`
+          }`}
           onClick={() => setOpen((prev) => !prev)}
           className="flex min-h-[42px] w-full items-center justify-between gap-3 rounded-lg border border-[#DEDCD2] bg-[#F3F0E8]/60 px-3.5 py-2 text-left text-sm text-[#292D29] transition-colors hover:border-[#35483D] focus:border-[#35483D] focus:bg-[#FAF9F5] focus:outline-none"
         >
           <div className="flex min-w-0 items-center gap-2">
             <Globe className="h-4 w-4 shrink-0 text-[#35483D]" aria-hidden="true" />
             <span className="truncate font-medium">{selected.nativeName}</span>
-            <span className="truncate text-xs text-[#292D29]/65">
-              ({selected.englishName})
-            </span>
+            {selected.nativeName !== selected.englishName && (
+              <span className="truncate text-xs text-[#292D29]/65">
+                ({selected.englishName})
+              </span>
+            )}
           </div>
           <ChevronDown
             className={`h-4 w-4 shrink-0 text-[#292D29]/60 transition-transform ${
@@ -273,7 +285,9 @@ export function LanguageSelector({
           </div>
 
           <div className="border-t border-[#DEDCD2] bg-[#F3F0E8]/60 px-3 py-2 text-[10px] leading-relaxed text-[#292D29]/70">
-            Text translation is available across all 43 languages. Voice &amp; video ASR verification varies by selected model.
+            {mode === 'interface'
+              ? 'Interface copy is localized in 8 primary languages (EN, MR, HI, TA, BN, UR, ES, AR) with English fallback and RTL direction for others.'
+              : 'Text translation is available across all 43 languages. Voice & video ASR verification varies by selected model.'}
           </div>
         </div>
       )}

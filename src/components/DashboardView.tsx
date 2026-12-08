@@ -19,6 +19,8 @@ interface DashboardViewProps {
   alerts: OfficialAlert[];
   isSubmitting: boolean;
   geminiConfigured: boolean | null;
+  locationDraft?: string;
+  onConsumeLocationDraft?: () => void;
   apiError?: { message: string; pendingPayload: ComposerPayload } | null;
   onRunSimulationFallback?: (payload: ComposerPayload) => void;
   onDismissApiError?: () => void;
@@ -36,6 +38,8 @@ export function DashboardView({
   alerts,
   isSubmitting,
   geminiConfigured,
+  locationDraft,
+  onConsumeLocationDraft,
   apiError,
   onRunSimulationFallback,
   onDismissApiError,
@@ -83,6 +87,8 @@ export function DashboardView({
               defaultOutputLanguage={settings.defaultOutputLanguage}
               autoDetectDefault={settings.autoDetectLanguage}
               defaultLocation={settings.autoAttachLocation ? userProfile.region : ''}
+              locationDraft={locationDraft}
+              onConsumeLocationDraft={onConsumeLocationDraft}
               isSubmitting={isSubmitting}
               apiError={apiError}
               onRunSimulationFallback={onRunSimulationFallback}

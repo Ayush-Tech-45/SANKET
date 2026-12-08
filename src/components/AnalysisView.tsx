@@ -240,7 +240,10 @@ export function AnalysisView({
           <span>{getCategoryLabel(analysis.category)}</span>
           <span aria-hidden="true">·</span>
           <span>
-            Detected input: {detectedLangOption.nativeName} ({detectedLangOption.englishName})
+            Detected input:{' '}
+            {detectedLangOption.nativeName === detectedLangOption.englishName
+              ? detectedLangOption.englishName
+              : `${detectedLangOption.nativeName} (${detectedLangOption.englishName})`}
           </span>
           <span aria-hidden="true">·</span>
           <span>{analysis.location}</span>
@@ -536,6 +539,21 @@ export function AnalysisView({
                 {analysis.evidence.videoObservations.keyMoments.map((moment) => (
                   <li key={moment} className="font-mono-tabular">
                     {moment}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {/* Media Processing Limitations (shown honestly when inline caps or codec constraints apply) */}
+          {analysis.evidence.limitations && analysis.evidence.limitations.length > 0 && (
+            <div className="border-t border-[#DEDCD2] pt-4">
+              <p className="text-xs font-medium text-[#B54708]">Media Processing Notes</p>
+              <ul className="mt-2 space-y-1 text-xs leading-relaxed text-[#B54708]">
+                {analysis.evidence.limitations.map((note) => (
+                  <li key={note} className="flex items-start gap-2">
+                    <span aria-hidden="true">·</span>
+                    <span>{note}</span>
                   </li>
                 ))}
               </ul>

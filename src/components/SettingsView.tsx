@@ -65,8 +65,14 @@ export function SettingsView({
                   })
                 }
                 variant="field"
+                mode="interface"
                 label="Interface language"
               />
+              <p className="mt-1.5 text-[11px] text-[#292D29]/65">
+                {getLanguageOption(settings.interfaceLanguage).supportTier.uiLocalized
+                  ? `${getLanguageOption(settings.interfaceLanguage).englishName}: UI copy & RTL direction active`
+                  : `${getLanguageOption(settings.interfaceLanguage).englishName}: UI falls back to English (${getLanguageOption(settings.interfaceLanguage).rtl ? 'RTL layout active' : 'LTR'})`}
+              </p>
             </div>
 
             <div>
@@ -82,6 +88,7 @@ export function SettingsView({
                   })
                 }
                 variant="field"
+                mode="ai"
                 label="Default output language"
                 align="right"
               />
@@ -193,9 +200,11 @@ export function SettingsView({
               <div className="text-xs leading-relaxed text-[#292D29]/80">
                 Backend Gemini Connection:{' '}
                 <strong className="font-medium text-[#35483D]">
-                  {geminiConfigured === true
-                    ? 'Connected via server route'
-                    : 'Not configured — Prototype Simulation active'}
+                  {geminiConfigured === null
+                    ? 'Checking server route...'
+                    : geminiConfigured
+                      ? 'Connected via server route'
+                      : 'Not configured — Prototype Simulation active'}
                 </strong>
               </div>
 

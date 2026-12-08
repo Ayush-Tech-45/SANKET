@@ -112,6 +112,7 @@ export default function App() {
     pendingPayload: ComposerPayload;
   } | null>(null);
   const [signInOpen, setSignInOpen] = useState(false);
+  const [prefilledLocation, setPrefilledLocation] = useState('');
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const pendingAnchorRef = useRef<string | null>(null);
 
@@ -234,6 +235,44 @@ export default function App() {
 
     try {
       const langOption = getLanguageOption(targetUserLang);
+
+      // Ensure bundled sample images (e.g. /src/assets/...) include base64 bytes for live Gemini vision
+      const preparedImages = await Promise.all(
+        payload.images.map(async (img) => {
+          if (img.base64Data || img.inlineLimitExceeded || !img.url.startsWith('/')) {
+            return {
+              name: img.name,
+              mimeType: img.mimeType,
+              base64Data: img.base64Data,
+              inlineLimitExceeded: img.inlineLimitExceeded,
+            };
+          }
+          try {
+            const imgRes = await fetch(img.url);
+            if (!imgRes.ok) {
+              return { name: img.name, mimeType: img.mimeType };
+            }
+            const blob = await imgRes.blob();
+            const b64 = await new Promise<string | undefined>((resolve) => {
+              const reader = new FileReader();
+              reader.onloadend = () => {
+                const str = typeof reader.result === 'string' ? reader.result : '';
+                resolve(str.includes(',') ? str.split(',')[1] : undefined);
+              };
+              reader.onerror = () => resolve(undefined);
+              reader.readAsDataURL(blob);
+            });
+            return {
+              name: img.name,
+              mimeType: blob.type || img.mimeType,
+              base64Data: b64,
+            };
+          } catch {
+            return { name: img.name, mimeType: img.mimeType };
+          }
+        }),
+      );
+
       const res = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -245,23 +284,28 @@ export default function App() {
           preferredLanguage: targetUserLang,
           preferredLanguageName: langOption.englishName,
           detectedLanguage: detectedLang,
-          images: payload.images
-            .filter((img) => Boolean(img.base64Data))
-            .map((img) => ({
-              name: img.name,
-              mimeType: img.mimeType,
-              base64Data: img.base64Data,
-            })),
-          audio: payload.audio?.base64Data
+          images: preparedImages.map((img) => ({
+            name: img.name,
+            mimeType: img.mimeType,
+            base64Data: img.base64Data,
+          })),
+          audio: payload.audio
             ? {
                 name: payload.audio.name,
                 mimeType: payload.audio.mimeType,
                 base64Data: payload.audio.base64Data,
                 durationSec: payload.audio.durationSec,
+                sampleTranscriptHint: payload.audio.sampleTranscriptHint,
               }
             : null,
           video: payload.video
-            ? { name: payload.video.name, durationSec: payload.video.durationSec }
+            ? {
+                name: payload.video.name,
+                mimeType: payload.video.mimeType,
+                durationSec: payload.video.durationSec,
+                base64Data: payload.video.base64Data,
+                sampledFrames: payload.video.sampledFrames,
+              }
             : null,
         }),
       });
@@ -285,6 +329,9 @@ export default function App() {
       }
 
       const raw = data.result || {};
+      const mediaLimitations: string[] = Array.isArray(data.mediaLimitations)
+        ? data.mediaLimitations.map(String)
+        : [];
       const seq = 413 + reports.length;
       const baseSim = buildSimulatedAnalysis(payload, seq, INITIAL_ALERTS);
 
@@ -339,11 +386,43 @@ export default function App() {
       const geminiObservations: string[] = Array.isArray(raw.imageObservations)
         ? raw.imageObservations.map(String)
         : [];
+      const geminiVideoObservation =
+        typeof raw.videoObservation === 'string' ? raw.videoObservation.trim() : '';
+      const geminiVideoMoments = Array.isArray(raw.videoKeyMoments)
+        ? raw.videoKeyMoments.map(String).filter(Boolean)
+        : [];
+
+      const inspectedImages = preparedImages.filter((img) => Boolean(img.base64Data));
+      let inspectedIdx = 0;
+      const mappedImages = baseSim.evidence.imageObservations.map((img, i) => {
+        const submitted = preparedImages[i];
+        if (!submitted?.base64Data) {
+          return {
+            ...img,
+            observation:
+              'Image exceeded inline transfer limit; local preview retained without AI visual inspection.',
+          };
+        }
+        const obs = geminiObservations[inspectedIdx];
+        inspectedIdx += 1;
+        return {
+          ...img,
+          observation:
+            obs || 'Submitted photograph included in Gemini multimodal analysis.',
+        };
+      });
+
+      const resolvedDetectedCode =
+        typeof raw.detectedLanguageCode === 'string' &&
+        getLanguageOption(raw.detectedLanguageCode).code === raw.detectedLanguageCode
+          ? raw.detectedLanguageCode
+          : baseSim.detectedLanguage;
 
       const geminiAnalysis: IncidentAnalysis = {
         ...baseSim,
         id: generateIncidentId(seq),
         title: String(raw.title || baseSim.title),
+        detectedLanguage: resolvedDetectedCode,
         analysisMode: 'gemini',
         evidence: {
           ...baseSim.evidence,
@@ -351,29 +430,49 @@ export default function App() {
             ? {
                 original: String(
                   raw.voiceTranscriptOriginal ||
-                    baseSim.evidence.voiceTranscript?.original ||
-                    '',
+                    payload.audio.sampleTranscriptHint ||
+                    'Audio exceeded inline transfer limit or contained no detectable speech.',
                 ),
                 english: String(
                   raw.voiceTranscriptEnglish ||
-                    baseSim.evidence.voiceTranscript?.english ||
-                    '',
+                    payload.audio.sampleTranscriptEnglish ||
+                    'Audio transcription unavailable for this clip.',
                 ),
                 durationSec: payload.audio.durationSec,
                 languageDetected: String(
                   raw.detectedLanguageName ||
-                    getLanguageOption(baseSim.detectedLanguage).englishName,
+                    getLanguageOption(resolvedDetectedCode).englishName,
                 ),
               }
             : undefined,
-          imageObservations: baseSim.evidence.imageObservations.map((img, i) => ({
-            ...img,
-            observation: geminiObservations[i] || img.observation,
-          })),
+          imageObservations:
+            inspectedImages.length === preparedImages.length ? mappedImages : mappedImages,
+          videoObservations: payload.video
+            ? {
+                filename: payload.video.name,
+                previewUrl: payload.video.url,
+                durationSec: payload.video.durationSec,
+                observation:
+                  geminiVideoObservation ||
+                  (payload.video.base64Data || (payload.video.sampledFrames?.length ?? 0) > 0
+                    ? 'Video evidence included in Gemini multimodal analysis.'
+                    : 'Video could not be decoded for AI visual inspection; metadata preserved only.'),
+                keyMoments:
+                  geminiVideoMoments.length > 0
+                    ? geminiVideoMoments
+                    : (payload.video.sampledFrames ?? []).map(
+                        (f, idx) =>
+                          `Frame ${idx + 1} captured at ${Math.floor(f.timestampSec / 60)
+                            .toString()
+                            .padStart(2, '0')}:${(f.timestampSec % 60).toString().padStart(2, '0')}`,
+                      ),
+              }
+            : undefined,
           extractedSignals:
             Array.isArray(raw.extractedSignals) && raw.extractedSignals.length > 0
               ? raw.extractedSignals.map(String)
               : baseSim.evidence.extractedSignals,
+          limitations: mediaLimitations.length > 0 ? mediaLimitations : undefined,
         },
         verification: baseSim.verification.map((item) =>
           item.basis === 'AI Inference'
@@ -406,9 +505,8 @@ export default function App() {
     setSettings((prev) => ({
       ...prev,
       interfaceLanguage: lang,
-      defaultOutputLanguage: lang === 'en' ? prev.defaultOutputLanguage : lang,
     }));
-    addToast('info', `Language set to ${getLanguageOption(lang).nativeName}.`);
+    addToast('info', `Interface language set to ${getLanguageOption(lang).nativeName}.`);
   };
 
   const handleResetDemoData = () => {
@@ -450,6 +548,8 @@ export default function App() {
             alerts={INITIAL_ALERTS}
             isSubmitting={isSubmitting}
             geminiConfigured={geminiConfigured}
+            locationDraft={prefilledLocation}
+            onConsumeLocationDraft={() => setPrefilledLocation('')}
             apiError={apiErrorPayload}
             onRunSimulationFallback={runSimulation}
             onDismissApiError={() => setApiErrorPayload(null)}
@@ -486,9 +586,9 @@ export default function App() {
             alerts={INITIAL_ALERTS}
             interfaceLanguage={settings.interfaceLanguage}
             onCreateReportFromAlert={(loc) => {
-              setUserProfile((prev) => ({ ...prev, region: loc }));
+              setPrefilledLocation(loc);
               handleNavigate('dashboard');
-              addToast('info', `Pre-selected region context: ${loc}`);
+              addToast('info', `Pre-filled location: ${loc}`);
             }}
           />
         )}

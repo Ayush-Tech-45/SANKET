@@ -23,6 +23,7 @@ import type {
   IncidentCategory,
   SupportedLanguage,
   VideoEvidenceInput,
+  VideoSampledFrame,
 } from '../types/sanket';
 import {
   INCIDENT_CATEGORIES,
@@ -41,6 +42,8 @@ interface MultimodalComposerProps {
   defaultOutputLanguage: SupportedLanguage;
   autoDetectDefault: boolean;
   defaultLocation?: string;
+  locationDraft?: string;
+  onConsumeLocationDraft?: () => void;
   isSubmitting: boolean;
   apiError?: { message: string; pendingPayload: ComposerPayload } | null;
   onRunSimulationFallback?: (payload: ComposerPayload) => void;
@@ -50,11 +53,40 @@ interface MultimodalComposerProps {
 }
 
 const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
+const MAX_VIDEO_INLINE_BYTES = 6 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
+const MAX_INLINE_AI_BYTES = 3.5 * 1024 * 1024;
+const MAX_INLINE_AUDIO_BYTES = 4.5 * 1024 * 1024;
 
-function readFileAsBase64(file: Blob): Promise<string | undefined> {
+function inferMimeFromExtension(name: string, kind: 'image' | 'audio' | 'video'): string {
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  if (kind === 'image') {
+    if (ext === 'png') return 'image/png';
+    if (ext === 'webp') return 'image/webp';
+    if (ext === 'gif') return 'image/gif';
+    if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+    return '';
+  }
+  if (kind === 'audio') {
+    if (ext === 'mp3') return 'audio/mpeg';
+    if (ext === 'wav') return 'audio/wav';
+    if (ext === 'm4a') return 'audio/mp4';
+    if (ext === 'ogg') return 'audio/ogg';
+    if (ext === 'webm') return 'audio/webm';
+    if (ext === 'aac') return 'audio/aac';
+    if (ext === 'flac') return 'audio/flac';
+    return '';
+  }
+  if (ext === 'mp4') return 'video/mp4';
+  if (ext === 'webm') return 'video/webm';
+  if (ext === 'mov') return 'video/quicktime';
+  return '';
+}
+
+function readBlobAsBase64(blob: Blob, maxBytes: number): Promise<string | undefined> {
   return new Promise((resolve) => {
-    if (file.size > 3.5 * 1024 * 1024) {
+    if (blob.size > maxBytes) {
       resolve(undefined);
       return;
     }
@@ -65,7 +97,111 @@ function readFileAsBase64(file: Blob): Promise<string | undefined> {
       resolve(base64);
     };
     reader.onerror = () => resolve(undefined);
-    reader.readAsDataURL(file);
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function extractVideoFramesAndDuration(
+  objectUrl: string,
+  fallbackDurationSec?: number,
+): Promise<{ durationSec: number; sampledFrames: VideoSampledFrame[] }> {
+  return new Promise((resolve) => {
+    const videoEl = document.createElement('video');
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+    videoEl.preload = 'auto';
+
+    let finished = false;
+    const finish = (durationSec: number, sampledFrames: VideoSampledFrame[]) => {
+      if (finished) return;
+      finished = true;
+      window.clearTimeout(timer);
+      videoEl.removeAttribute('src');
+      videoEl.load();
+      resolve({ durationSec, sampledFrames });
+    };
+
+    const timer = window.setTimeout(() => {
+      finish(Math.max(1, Math.round(fallbackDurationSec ?? 12)), []);
+    }, 6000);
+
+    videoEl.onerror = () => {
+      finish(Math.max(1, Math.round(fallbackDurationSec ?? 12)), []);
+    };
+
+    videoEl.onloadedmetadata = async () => {
+      const rawDur =
+        Number.isFinite(videoEl.duration) && videoEl.duration > 0
+          ? videoEl.duration
+          : fallbackDurationSec ?? 12;
+      const durationSec = Math.max(1, Math.round(rawDur));
+
+      const fractions = rawDur >= 4 ? [0.15, 0.4, 0.65, 0.85] : [0.2, 0.7];
+      const sampledFrames: VideoSampledFrame[] = [];
+
+      const captureAt = (sec: number): Promise<VideoSampledFrame | null> =>
+        new Promise((resFrame) => {
+          const onSeeked = () => {
+            videoEl.removeEventListener('seeked', onSeeked);
+            try {
+              const vw = videoEl.videoWidth || 640;
+              const vh = videoEl.videoHeight || 360;
+              const scale = Math.min(1, 640 / vw);
+              const canvas = document.createElement('canvas');
+              canvas.width = Math.max(1, Math.round(vw * scale));
+              canvas.height = Math.max(1, Math.round(vh * scale));
+              const ctx = canvas.getContext('2d');
+              if (!ctx) {
+                resFrame(null);
+                return;
+              }
+              ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+              const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+              const base64Data = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
+              if (!base64Data) {
+                resFrame(null);
+                return;
+              }
+              resFrame({
+                timestampSec: Math.max(0, Math.round(sec)),
+                mimeType: 'image/jpeg',
+                base64Data,
+              });
+            } catch {
+              resFrame(null);
+            }
+          };
+
+          const seekTimeout = window.setTimeout(() => {
+            videoEl.removeEventListener('seeked', onSeeked);
+            resFrame(null);
+          }, 1500);
+
+          videoEl.addEventListener(
+            'seeked',
+            () => {
+              window.clearTimeout(seekTimeout);
+              onSeeked();
+            },
+            { once: true },
+          );
+          try {
+            videoEl.currentTime = Math.min(Math.max(0, sec), Math.max(0.1, rawDur - 0.1));
+          } catch {
+            window.clearTimeout(seekTimeout);
+            resFrame(null);
+          }
+        });
+
+      for (const frac of fractions) {
+        const frame = await captureAt(rawDur * frac);
+        if (frame) sampledFrames.push(frame);
+      }
+
+      finish(durationSec, sampledFrames);
+    };
+
+    videoEl.src = objectUrl;
   });
 }
 
@@ -74,6 +210,8 @@ export function MultimodalComposer({
   defaultOutputLanguage,
   autoDetectDefault,
   defaultLocation = '',
+  locationDraft = '',
+  onConsumeLocationDraft,
   isSubmitting,
   apiError,
   onRunSimulationFallback,
@@ -84,7 +222,7 @@ export function MultimodalComposer({
   const [activeSampleId, setActiveSampleId] = useState<string | null>(null);
   const [text, setText] = useState('');
   const [additionalNotes, setAdditionalNotes] = useState('');
-  const [location, setLocation] = useState(defaultLocation);
+  const [location, setLocation] = useState(locationDraft || defaultLocation);
   const [coordinates, setCoordinates] = useState<{ lat: number; lng: number } | undefined>(
     undefined,
   );
@@ -105,12 +243,14 @@ export function MultimodalComposer({
 
   // Image state
   const [images, setImages] = useState<ImageEvidenceInput[]>([]);
+  const [imageError, setImageError] = useState('');
   const [isDragOver, setIsDragOver] = useState(false);
 
   // Video state
   const [video, setVideo] = useState<VideoEvidenceInput | null>(null);
   const [isCameraOpen, setIsCameraOpen] = useState(false);
   const [isRecordingVideo, setIsRecordingVideo] = useState(false);
+  const [isProcessingVideo, setIsProcessingVideo] = useState(false);
   const [videoRecordSeconds, setVideoRecordSeconds] = useState(0);
   const [videoError, setVideoError] = useState('');
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -118,6 +258,10 @@ export function MultimodalComposer({
   const videoRecorderRef = useRef<MediaRecorder | null>(null);
   const videoChunksRef = useRef<BlobPart[]>([]);
   const videoTimerRef = useRef<number | null>(null);
+
+  // Track unsubmitted blob URLs for clean revocation without breaking submitted report history
+  const activeSampleRef = useRef<string | null>(null);
+  const submittedUrlsRef = useRef<Set<string>>(new Set());
 
   // Location & Validation state
   const [isLocating, setIsLocating] = useState(false);
@@ -129,15 +273,28 @@ export function MultimodalComposer({
   const labels = getUiLabels(interfaceLanguage);
   const isTextRtl = isRtlLanguage(detectedLang) || isRtlLanguage(preferredLanguage);
 
+  const safeRevokeBlobUrl = (url?: string) => {
+    if (url && url.startsWith('blob:') && !submittedUrlsRef.current.has(url)) {
+      URL.revokeObjectURL(url);
+    }
+  };
+
   useEffect(() => {
     setPreferredLanguage(defaultOutputLanguage);
   }, [defaultOutputLanguage]);
 
   useEffect(() => {
-    if (defaultLocation && !location) {
+    if (locationDraft) {
+      setLocation(locationDraft);
+      onConsumeLocationDraft?.();
+    }
+  }, [locationDraft, onConsumeLocationDraft]);
+
+  useEffect(() => {
+    if (defaultLocation && !location && !locationDraft) {
       setLocation(defaultLocation);
     }
-  }, [defaultLocation, location]);
+  }, [defaultLocation, location, locationDraft]);
 
   useEffect(() => {
     return () => {
@@ -201,14 +358,18 @@ export function MultimodalComposer({
         const mimeType = recorder.mimeType || 'audio/webm';
         const blob = new Blob(audioChunksRef.current, { type: mimeType });
         const url = URL.createObjectURL(blob);
-        const base64Data = await readFileAsBase64(blob);
-        setAudio({
-          name: `voice-note-${Date.now()}.webm`,
-          durationSec: Math.max(1, seconds),
-          url,
-          mimeType,
-          source: 'recorded',
-          base64Data,
+        const base64Data = await readBlobAsBase64(blob, MAX_INLINE_AUDIO_BYTES);
+        setAudio((prev) => {
+          safeRevokeBlobUrl(prev?.url);
+          return {
+            name: `voice-note-${Date.now()}.webm`,
+            durationSec: Math.max(1, seconds),
+            url,
+            mimeType,
+            source: 'recorded',
+            base64Data,
+            inlineLimitExceeded: !base64Data && blob.size > MAX_INLINE_AUDIO_BYTES,
+          };
         });
         setIsRecordingAudio(false);
         stopAudioStream();
@@ -234,72 +395,107 @@ export function MultimodalComposer({
   const handleAudioUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setAudioError('');
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    if (!file.type.startsWith('audio/')) {
-      setAudioError('Please select a valid audio file (MP3, WAV, M4A, or WebM).');
+
+    const effectiveMime = file.type || inferMimeFromExtension(file.name, 'audio');
+    if (!effectiveMime.startsWith('audio/')) {
+      setAudioError('Please select a valid audio file (MP3, WAV, M4A, OGG, or WebM).');
       return;
     }
+    if (file.size > MAX_AUDIO_BYTES) {
+      setAudioError('Audio file exceeds the 20 MB upload limit.');
+      return;
+    }
+
     const url = URL.createObjectURL(file);
-    const base64Data = await readFileAsBase64(file);
+    const base64Data = await readBlobAsBase64(file, MAX_INLINE_AUDIO_BYTES);
+    const inlineLimitExceeded = !base64Data && file.size > MAX_INLINE_AUDIO_BYTES;
+
+    const attachUploadedAudio = (durationSec: number) => {
+      setAudio((prev) => {
+        safeRevokeBlobUrl(prev?.url);
+        return {
+          name: file.name,
+          durationSec: Math.max(1, durationSec),
+          url,
+          mimeType: effectiveMime,
+          source: 'uploaded',
+          base64Data,
+          inlineLimitExceeded,
+        };
+      });
+    };
 
     const probe = document.createElement('audio');
     probe.src = url;
     probe.onloadedmetadata = () => {
       const durationSec = Number.isFinite(probe.duration) ? Math.round(probe.duration) : 15;
-      setAudio({
-        name: file.name,
-        durationSec: Math.max(1, durationSec),
-        url,
-        mimeType: file.type,
-        source: 'uploaded',
-        base64Data,
-      });
-      onNotify('success', `Audio "${file.name}" attached.`);
+      attachUploadedAudio(durationSec);
+      onNotify(
+        inlineLimitExceeded ? 'warning' : 'success',
+        inlineLimitExceeded
+          ? `Audio "${file.name}" attached (exceeds 4.5 MB live AI inline transfer limit).`
+          : `Audio "${file.name}" attached.`,
+      );
     };
     probe.onerror = () => {
-      setAudio({
-        name: file.name,
-        durationSec: 15,
-        url,
-        mimeType: file.type,
-        source: 'uploaded',
-        base64Data,
-      });
+      attachUploadedAudio(15);
     };
-    e.target.value = '';
   };
 
   const processImageFiles = async (fileList: FileList | File[]) => {
+    setImageError('');
     const incoming = Array.from(fileList);
     const accepted: ImageEvidenceInput[] = [];
+    const errors: string[] = [];
 
     for (const file of incoming) {
-      if (!file.type.startsWith('image/')) {
-        onNotify('warning', `Skipped "${file.name}" — only image files are supported.`);
+      const effectiveMime = file.type || inferMimeFromExtension(file.name, 'image');
+      if (!effectiveMime.startsWith('image/')) {
+        const msg = `Skipped "${file.name}" — only image files (JPEG, PNG, WebP, GIF) are supported.`;
+        errors.push(msg);
+        onNotify('warning', msg);
         continue;
       }
       if (file.size > MAX_IMAGE_BYTES) {
-        onNotify('warning', `"${file.name}" exceeds the 15 MB image limit.`);
+        const msg = `"${file.name}" exceeds the 15 MB image limit.`;
+        errors.push(msg);
+        onNotify('warning', msg);
         continue;
       }
       const url = URL.createObjectURL(file);
-      const base64Data = await readFileAsBase64(file);
+      const base64Data = await readBlobAsBase64(file, MAX_INLINE_AI_BYTES);
+      const inlineLimitExceeded = !base64Data && file.size > MAX_INLINE_AI_BYTES;
       accepted.push({
         id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         name: file.name,
         sizeBytes: file.size,
         url,
-        mimeType: file.type,
+        mimeType: effectiveMime,
         base64Data,
+        inlineLimitExceeded,
       });
+    }
+
+    if (errors.length > 0) {
+      setImageError(errors[0]);
     }
 
     if (accepted.length > 0) {
       setImages((prev) => [...prev, ...accepted]);
-      onNotify(
-        'success',
-        `Added ${accepted.length} image${accepted.length > 1 ? 's' : ''} to report.`,
-      );
+      const oversizedAi = accepted.filter((i) => i.inlineLimitExceeded).length;
+      if (oversizedAi > 0) {
+        onNotify(
+          'warning',
+          `Added ${accepted.length} image(s); files over 3.5 MB are previewed locally only.`,
+        );
+      } else {
+        onNotify(
+          'success',
+          `Added ${accepted.length} image${accepted.length > 1 ? 's' : ''} to report.`,
+        );
+      }
     }
   };
 
@@ -332,6 +528,67 @@ export function MultimodalComposer({
     }
   };
 
+  const finalizeAttachedVideo = async (
+    blobOrFile: Blob,
+    name: string,
+    mimeType: string,
+    source: 'recorded' | 'uploaded',
+    fallbackDurationSec?: number,
+  ) => {
+    const url = URL.createObjectURL(blobOrFile);
+    setIsProcessingVideo(true);
+    setVideoError('');
+
+    try {
+      const [base64Data, extracted] = await Promise.all([
+        readBlobAsBase64(blobOrFile, MAX_VIDEO_INLINE_BYTES),
+        extractVideoFramesAndDuration(url, fallbackDurationSec),
+      ]);
+
+      if (!base64Data && extracted.sampledFrames.length === 0) {
+        URL.revokeObjectURL(url);
+        setIsProcessingVideo(false);
+        setVideoError(
+          'Unable to decode frames from this video and the file exceeds the 6 MB inline upload limit. Please upload an MP4 or WebM clip that plays in your browser.',
+        );
+        return;
+      }
+
+      setVideo((prev) => {
+        safeRevokeBlobUrl(prev?.url);
+        return {
+          name,
+          sizeBytes: blobOrFile.size,
+          durationSec: extracted.durationSec,
+          url,
+          mimeType,
+          source,
+          base64Data,
+          sampledFrames: extracted.sampledFrames,
+        };
+      });
+      setIsProcessingVideo(false);
+
+      if (!base64Data && extracted.sampledFrames.length > 0) {
+        onNotify(
+          'info',
+          `Video "${name}" attached (${extracted.sampledFrames.length} keyframes extracted; audio exceeds 6 MB inline limit).`,
+        );
+      } else {
+        onNotify(
+          'success',
+          source === 'recorded'
+            ? 'Camera video clip captured for multimodal analysis.'
+            : `Video "${name}" attached for multimodal analysis.`,
+        );
+      }
+    } catch {
+      URL.revokeObjectURL(url);
+      setIsProcessingVideo(false);
+      setVideoError('Could not process this video clip. Please try a standard MP4 or WebM file.');
+    }
+  };
+
   const handleStartVideoRecording = () => {
     const stream = videoStreamRef.current;
     if (!stream) return;
@@ -356,17 +613,14 @@ export function MultimodalComposer({
     recorder.onstop = () => {
       const mimeType = recorder.mimeType || 'video/webm';
       const blob = new Blob(videoChunksRef.current, { type: mimeType });
-      const url = URL.createObjectURL(blob);
-      setVideo({
-        name: `camera-capture-${Date.now()}.webm`,
-        sizeBytes: blob.size,
-        durationSec: Math.max(1, seconds),
-        url,
-        mimeType,
-        source: 'recorded',
-      });
       stopVideoStream();
-      onNotify('success', 'Camera video clip captured.');
+      void finalizeAttachedVideo(
+        blob,
+        `camera-capture-${Date.now()}.webm`,
+        mimeType,
+        'recorded',
+        Math.max(1, seconds),
+      );
     };
 
     recorder.start();
@@ -381,9 +635,12 @@ export function MultimodalComposer({
   const handleVideoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     setVideoError('');
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+
+    const effectiveMime = file.type || inferMimeFromExtension(file.name, 'video');
     const allowedTypes = ['video/mp4', 'video/webm', 'video/quicktime'];
-    if (!allowedTypes.includes(file.type) && !file.type.startsWith('video/')) {
+    if (!allowedTypes.includes(effectiveMime) && !effectiveMime.startsWith('video/')) {
       setVideoError('Unsupported format. Please upload MP4, WebM, or MOV video.');
       return;
     }
@@ -392,32 +649,7 @@ export function MultimodalComposer({
       return;
     }
 
-    const url = URL.createObjectURL(file);
-    const probe = document.createElement('video');
-    probe.src = url;
-    probe.onloadedmetadata = () => {
-      const durationSec = Number.isFinite(probe.duration) ? Math.round(probe.duration) : 12;
-      setVideo({
-        name: file.name,
-        sizeBytes: file.size,
-        durationSec: Math.max(1, durationSec),
-        url,
-        mimeType: file.type || 'video/mp4',
-        source: 'uploaded',
-      });
-      onNotify('success', `Video "${file.name}" attached.`);
-    };
-    probe.onerror = () => {
-      setVideo({
-        name: file.name,
-        sizeBytes: file.size,
-        durationSec: 12,
-        url,
-        mimeType: file.type || 'video/mp4',
-        source: 'uploaded',
-      });
-    };
-    e.target.value = '';
+    void finalizeAttachedVideo(file, file.name, effectiveMime, 'uploaded');
   };
 
   const handleDetectLocation = () => {
@@ -449,9 +681,11 @@ export function MultimodalComposer({
   const handleLoadSample = (scenarioId: string) => {
     const found = SAMPLE_COMPOSER_SCENARIOS.find((s) => s.id === scenarioId);
     if (!found) return;
+    activeSampleRef.current = scenarioId;
     setActiveSampleId(scenarioId);
     setValidationError('');
     setAudioError('');
+    setImageError('');
     setVideoError('');
     setText(found.payload.text ?? '');
     setAdditionalNotes(found.payload.additionalNotes ?? '');
@@ -460,20 +694,40 @@ export function MultimodalComposer({
     setPreferredLanguage(found.payload.preferredLanguage ?? 'en');
     setAutoDetectLanguage(found.payload.autoDetectLanguage ?? true);
 
+    images.forEach((img) => safeRevokeBlobUrl(img.url));
     if (found.payload.sampleImage) {
+      const sampleImgId = `sample-${found.id}`;
+      const sampleUrl = found.payload.sampleImage.url;
       setImages([
         {
-          id: `sample-${found.id}`,
+          id: sampleImgId,
           name: found.payload.sampleImage.name,
           sizeBytes: 245000,
-          url: found.payload.sampleImage.url,
+          url: sampleUrl,
           mimeType: 'image/jpeg',
         },
       ]);
+      // Pre-encode bundled asset so live Gemini receives image bytes immediately
+      fetch(sampleUrl)
+        .then((res) => (res.ok ? res.blob() : null))
+        .then(async (blob) => {
+          if (!blob || activeSampleRef.current !== scenarioId) return;
+          const b64 = await readBlobAsBase64(blob, MAX_INLINE_AI_BYTES);
+          if (!b64 || activeSampleRef.current !== scenarioId) return;
+          setImages((prev) =>
+            prev.map((img) =>
+              img.id === sampleImgId
+                ? { ...img, sizeBytes: blob.size, mimeType: blob.type || img.mimeType, base64Data: b64 }
+                : img,
+            ),
+          );
+        })
+        .catch(() => {});
     } else {
       setImages([]);
     }
 
+    safeRevokeBlobUrl(audio?.url);
     if (found.payload.sampleVoiceHint) {
       setAudio({
         name: 'marathi-voice-sample.wav',
@@ -488,26 +742,41 @@ export function MultimodalComposer({
       setAudio(null);
     }
 
+    safeRevokeBlobUrl(video?.url);
     setVideo(null);
     onNotify('info', `Loaded sample scenario: ${found.label}`);
   };
 
   const handleResetAll = () => {
+    activeSampleRef.current = null;
     setActiveSampleId(null);
     setText('');
     setAdditionalNotes('');
     setLocation('');
     setCoordinates(undefined);
+    images.forEach((img) => safeRevokeBlobUrl(img.url));
+    safeRevokeBlobUrl(audio?.url);
+    safeRevokeBlobUrl(video?.url);
     setImages([]);
     setAudio(null);
     setVideo(null);
     setValidationError('');
     setAudioError('');
+    setImageError('');
     setVideoError('');
   };
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isRecordingAudio || isRecordingVideo) {
+      setValidationError('Please finish or stop active voice/video recording before analyzing.');
+      return;
+    }
+    if (isProcessingVideo) {
+      setValidationError('Video frames are still preparing; please wait a moment before submitting.');
+      return;
+    }
+
     const payload: ComposerPayload = {
       text,
       additionalNotes,
@@ -525,6 +794,14 @@ export function MultimodalComposer({
       setValidationError(validation.error ?? 'Please add incident details before submitting.');
       return;
     }
+
+    // Mark submitted blob URLs so navigating/re-rendering keeps preview playback working
+    if (audio?.url) submittedUrlsRef.current.add(audio.url);
+    images.forEach((img) => {
+      if (img.url) submittedUrlsRef.current.add(img.url);
+    });
+    if (video?.url) submittedUrlsRef.current.add(video.url);
+
     setValidationError('');
     onSubmit(payload);
   };
@@ -534,10 +811,12 @@ export function MultimodalComposer({
   const showAttachmentDock =
     isRecordingAudio ||
     isCameraOpen ||
+    isProcessingVideo ||
     Boolean(audio) ||
     images.length > 0 ||
     Boolean(video) ||
     Boolean(audioError) ||
+    Boolean(imageError) ||
     Boolean(videoError);
 
   return (
@@ -572,6 +851,7 @@ export function MultimodalComposer({
             value={preferredLanguage}
             onChange={setPreferredLanguage}
             variant="field"
+            mode="ai"
             label="Preferred output language"
           />
         </div>
@@ -639,7 +919,9 @@ export function MultimodalComposer({
             <span>
               Detected:{' '}
               <strong className="font-medium text-[#35483D]">
-                {detectedLangOption.nativeName} ({detectedLangOption.englishName})
+                {detectedLangOption.nativeName === detectedLangOption.englishName
+                  ? detectedLangOption.englishName
+                  : `${detectedLangOption.nativeName} (${detectedLangOption.englishName})`}
               </strong>
             </span>
             <span aria-hidden="true">·</span>
@@ -850,18 +1132,32 @@ export function MultimodalComposer({
                       Sample voice transcript attached for analysis.
                     </p>
                   )}
+                  {audio.inlineLimitExceeded && (
+                    <p className="mt-1 text-[11px] text-[#B54708]">
+                      Exceeds 4.5 MB live AI inline upload cap; local playback only.
+                    </p>
+                  )}
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setAudio(null)}
+                onClick={() => {
+                  safeRevokeBlobUrl(audio.url);
+                  setAudio(null);
+                }}
                 aria-label={`Delete voice attachment ${audio.name}`}
-                className="inline-flex shrink-0 items-center gap-1 self-start text-xs font-medium text-[#B42318] hover:underline sm:self-center"
+                className="inline-flex min-h-[36px] shrink-0 items-center gap-1 self-start text-xs font-medium text-[#B42318] hover:underline sm:self-center"
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Remove</span>
               </button>
             </div>
+          )}
+
+          {imageError && (
+            <p className="text-xs leading-relaxed text-[#B42318]" role="alert">
+              {imageError}
+            </p>
           )}
 
           {/* Attached Images Gallery */}
@@ -889,16 +1185,18 @@ export function MultimodalComposer({
                         </p>
                         <p className="font-mono-tabular text-[11px] text-[#292D29]/60">
                           {Math.max(1, Math.round(img.sizeBytes / 1024))} KB
+                          {img.inlineLimitExceeded ? ' · >3.5MB preview only' : ''}
                         </p>
                       </div>
                     </div>
                     <button
                       type="button"
-                      onClick={() =>
-                        setImages((prev) => prev.filter((item) => item.id !== img.id))
-                      }
+                      onClick={() => {
+                        safeRevokeBlobUrl(img.url);
+                        setImages((prev) => prev.filter((item) => item.id !== img.id));
+                      }}
                       aria-label={`Remove image ${img.name}`}
-                      className="rounded p-1.5 text-[#292D29]/60 hover:bg-[#F3F0E8] hover:text-[#B42318]"
+                      className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded p-1.5 text-[#292D29]/60 hover:bg-[#F3F0E8] hover:text-[#B42318]"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
@@ -934,6 +1232,13 @@ export function MultimodalComposer({
             </div>
           )}
 
+          {isProcessingVideo && (
+            <div className="flex items-center gap-2 text-xs text-[#35483D]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              <span>Extracting video frames for multimodal analysis...</span>
+            </div>
+          )}
+
           {videoError && (
             <p className="text-xs leading-relaxed text-[#B42318]" role="alert">
               {videoError}
@@ -951,24 +1256,31 @@ export function MultimodalComposer({
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="truncate font-medium text-[#292D29]">
                   {video.name} · <span className="font-mono-tabular">{formatDuration(video.durationSec)}</span>
+                  {video.sampledFrames && video.sampledFrames.length > 0
+                    ? ` · ${video.sampledFrames.length} keyframes ready`
+                    : ''}
                 </span>
                 <div className="flex items-center gap-4">
                   <button
                     type="button"
                     onClick={() => {
+                      safeRevokeBlobUrl(video.url);
                       setVideo(null);
                       handleOpenCamera();
                     }}
-                    className="inline-flex items-center gap-1 font-medium text-[#35483D] hover:underline"
+                    className="inline-flex min-h-[36px] items-center gap-1 font-medium text-[#35483D] hover:underline"
                   >
                     <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Retake</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => setVideo(null)}
+                    onClick={() => {
+                      safeRevokeBlobUrl(video.url);
+                      setVideo(null);
+                    }}
                     aria-label={`Delete video ${video.name}`}
-                    className="inline-flex items-center gap-1 font-medium text-[#B42318] hover:underline"
+                    className="inline-flex min-h-[36px] items-center gap-1 font-medium text-[#B42318] hover:underline"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Remove</span>
@@ -1099,7 +1411,11 @@ export function MultimodalComposer({
       <div className="mt-6 flex flex-col items-start justify-between gap-4 border-t border-[#DEDCD2] pt-5 sm:flex-row sm:items-center">
         <span className="inline-flex items-center gap-1.5 text-xs text-[#292D29]/75">
           <Check className="h-3.5 w-3.5 text-[#35483D]" aria-hidden="true" />
-          Dual output: {preferredLangOption.nativeName} ({preferredLangOption.englishName}) + English
+          Dual output:{' '}
+          {preferredLangOption.code === 'en' ||
+          preferredLangOption.nativeName === preferredLangOption.englishName
+            ? preferredLangOption.englishName
+            : `${preferredLangOption.nativeName} (${preferredLangOption.englishName}) + English`}
         </span>
 
         <button

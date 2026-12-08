@@ -34,6 +34,15 @@ export function SignInModal({
     }
   }, [open, profile]);
 
+  useEffect(() => {
+    if (!open) return;
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -58,6 +67,9 @@ export function SignInModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="signin-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#292D29]/40 p-4 backdrop-blur-[2px]"
     >
       <div className="w-full max-w-md rounded-xl border border-[#DEDCD2] bg-[#FAF9F5] p-6 text-[#292D29]">
@@ -131,13 +143,14 @@ export function SignInModal({
 
             <div>
               <label className="mb-1.5 block text-xs font-medium text-[#292D29]">
-                Preferred Language
+                Preferred Output Language
               </label>
               <LanguageSelector
                 value={preferredLanguage}
                 onChange={setPreferredLanguage}
                 variant="field"
-                label="Profile preferred language"
+                mode="ai"
+                label="Profile preferred output language"
                 align="right"
               />
             </div>

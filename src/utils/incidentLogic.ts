@@ -11,8 +11,6 @@ import type {
 } from '../types/sanket';
 import { LANGUAGE_CATALOGUE } from '../data/languages';
 
-export const SUPPORTED_LANGUAGES: LanguageOption[] = LANGUAGE_CATALOGUE;
-
 export const INCIDENT_CATEGORIES: Array<{ value: IncidentCategory; label: string }> = [
   { value: 'flooding', label: 'Flooding & Waterlogging' },
   { value: 'infrastructure', label: 'Road & Infrastructure' },
@@ -553,7 +551,10 @@ function buildLocalizedSimulation(
 
   return {
     languageCode: lang,
-    languageLabel: `${langOption.nativeName} (${langOption.englishName})`,
+    languageLabel:
+      langOption.nativeName === langOption.englishName
+        ? langOption.nativeName
+        : `${langOption.nativeName} (${langOption.englishName})`,
     summary,
     structuredFields: {
       incident: t.incidentByCat[category],

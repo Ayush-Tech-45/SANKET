@@ -109,7 +109,7 @@ export function Navbar({
         {/* Zone 2: Editorial Navigation with Interactive Dropdowns */}
         <nav
           aria-label="Primary navigation"
-          className="hidden items-center gap-6 md:flex"
+          className="hidden items-center gap-6 lg:flex"
         >
           {/* Platform Dropdown */}
           <div className="relative">
@@ -314,11 +314,12 @@ export function Navbar({
         </nav>
 
         {/* Zone 3: Searchable Language Selector, Profile, Primary CTA */}
-        <div className="hidden shrink-0 items-center gap-2.5 md:flex">
+        <div className="hidden shrink-0 items-center gap-2.5 lg:flex">
           <LanguageSelector
             value={interfaceLanguage}
             onChange={onChangeLanguage}
             variant="compact"
+            mode="interface"
             label="Interface language"
             align="right"
           />
@@ -343,13 +344,13 @@ export function Navbar({
           )}
         </div>
 
-        {/* Mobile Controls */}
-        <div className="flex items-center gap-2 md:hidden">
+        {/* Mobile & Tablet Controls */}
+        <div className="flex items-center gap-2 lg:hidden">
           {currentView !== 'dashboard' && (
             <button
               type="button"
               onClick={() => handleNavClick('dashboard')}
-              className="shrink-0 whitespace-nowrap rounded-lg bg-[#35483D] px-3 py-2 text-xs font-medium text-[#FAF9F5]"
+              className="inline-flex min-h-[40px] shrink-0 items-center whitespace-nowrap rounded-lg bg-[#35483D] px-3 py-2 text-xs font-medium text-[#FAF9F5]"
             >
               Report
             </button>
@@ -372,7 +373,7 @@ export function Navbar({
 
       {/* Mobile Navigation Drawer */}
       {mobileOpen && (
-        <div className="border-t border-[#DEDCD2] bg-[#FAF9F5] px-4 py-4 md:hidden">
+        <div className="border-t border-[#DEDCD2] bg-[#FAF9F5] px-4 py-4 lg:hidden">
           <nav aria-label="Mobile navigation" className="flex flex-col gap-1">
             {[
               { label: 'Home & Overview', view: 'landing' as AppView, anchor: 'top' },
@@ -396,12 +397,13 @@ export function Navbar({
           <div className="mt-4 space-y-3 border-t border-[#DEDCD2] pt-4">
             <div>
               <p className="mb-1.5 text-xs font-medium text-[#292D29]/70">
-                Interface Language (43 Supported)
+                Interface Language (8 UI · 43 Catalogue)
               </p>
               <LanguageSelector
                 value={interfaceLanguage}
                 onChange={onChangeLanguage}
                 variant="field"
+                mode="interface"
                 label="Mobile interface language"
               />
             </div>

@@ -60,6 +60,7 @@ export interface ImageEvidenceInput {
   url: string;
   mimeType: string;
   base64Data?: string;
+  inlineLimitExceeded?: boolean;
 }
 
 export interface AudioEvidenceInput {
@@ -71,6 +72,13 @@ export interface AudioEvidenceInput {
   sampleTranscriptHint?: string;
   sampleTranscriptEnglish?: string;
   base64Data?: string;
+  inlineLimitExceeded?: boolean;
+}
+
+export interface VideoSampledFrame {
+  timestampSec: number;
+  mimeType: string;
+  base64Data: string;
 }
 
 export interface VideoEvidenceInput {
@@ -80,6 +88,8 @@ export interface VideoEvidenceInput {
   url: string;
   mimeType: string;
   source: 'recorded' | 'uploaded';
+  base64Data?: string;
+  sampledFrames?: VideoSampledFrame[];
 }
 
 export interface MultimodalEvidence {
@@ -103,6 +113,7 @@ export interface MultimodalEvidence {
     durationSec: number;
   };
   extractedSignals: string[];
+  limitations?: string[];
 }
 
 export interface StructuredIncidentFields {
