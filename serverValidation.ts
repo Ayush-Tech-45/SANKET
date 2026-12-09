@@ -73,6 +73,7 @@ export interface ValidatedAnalyzePayload {
   additionalNotes: string;
   location: string;
   category: string;
+  categoryManuallySelected: boolean;
   preferredLanguage: string;
   preferredLanguageName: string;
   detectedLanguage: string;
@@ -175,6 +176,7 @@ export function validateAnalyzePayload(rawBody: unknown): ValidationOutcome {
   const location =
     sanitizeUntrustedText(rawBody.location, MAX_LOCATION_LENGTH) || 'Unspecified location';
   const category = sanitizeUntrustedText(rawBody.category, MAX_CATEGORY_LENGTH) || 'other';
+  const categoryManuallySelected = rawBody.categoryManuallySelected === true;
   const preferredLanguage =
     sanitizeUntrustedText(rawBody.preferredLanguage, MAX_LANGUAGE_CODE_LENGTH) || 'en';
   const preferredLanguageName =
@@ -427,6 +429,7 @@ export function validateAnalyzePayload(rawBody: unknown): ValidationOutcome {
       additionalNotes,
       location,
       category,
+      categoryManuallySelected,
       preferredLanguage,
       preferredLanguageName,
       detectedLanguage,

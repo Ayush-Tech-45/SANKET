@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSimulatedAnalysis,
+  classifyIncidentCategory,
   detectLanguageFromText,
   filterAlerts,
   filterReports,
@@ -275,4 +276,61 @@ test('plain-text export contains mode, both evidence and verification sections',
   assert.match(report, /INFORMATION VERIFICATION/);
   assert.match(report, /RECOMMENDED ACTIONS/);
   assert.match(report, /SNK-2026-0090/);
+});
+
+test('classifyIncidentCategory accurately detects all civic and emergency categories from text and voice hints', () => {
+  const flood = classifyIncidentCategory({
+    text: 'Severe waterlogging and overflowing storm drain along main road.',
+  });
+  assert.equal(flood.category, 'flooding');
+  assert.equal(flood.ambiguous, false);
+  assert.equal(flood.reason, 'AI Suggested Category');
+
+  const accident = classifyIncidentCategory({
+    text: 'Road accident with an overturned truck blocking both lanes near bridge.',
+  });
+  assert.equal(accident.category, 'infrastructure');
+  assert.equal(accident.ambiguous, false);
+
+  const fire = classifyIncidentCategory({
+    text: 'Thick smoke billowing and flames visible from a ground-floor warehouse fire.',
+  });
+  assert.equal(fire.category, 'fire');
+  assert.equal(fire.confidence, 'high');
+
+  const medical = classifyIncidentCategory({
+    text: 'Medical emergency: unconscious person outside station, ambulance requested urgently.',
+  });
+  assert.equal(medical.category, 'medical');
+  assert.equal(medical.ambiguous, false);
+
+  const utility = classifyIncidentCategory({
+    text: 'Power outage across Sector 7 after transformer sparking knocked out electricity.',
+  });
+  assert.equal(utility.category, 'utility');
+  assert.equal(utility.ambiguous, false);
+
+  const weather = classifyIncidentCategory({
+    text: 'Severe hailstorm and squall wind gusts warning in coastal block.',
+  });
+  assert.equal(weather.category, 'weather');
+  assert.equal(weather.ambiguous, false);
+
+  // Voice transcript contribution
+  const fromAudioTranscript = classifyIncidentCategory({
+    text: 'Please review attached voice message urgently.',
+    audioTranscript: 'मुख्य रस्त्यावर पाणी साचले आहे आणि नाला भरून वाहत आहे.',
+  });
+  assert.equal(fromAudioTranscript.category, 'flooding');
+  assert.equal(fromAudioTranscript.ambiguous, false);
+});
+
+test('classifyIncidentCategory refuses to force an inaccurate category when input is vague or ambiguous', () => {
+  const ambiguous = classifyIncidentCategory({
+    text: 'Something strange is happening near the gate right now, please come check.',
+  });
+  assert.equal(ambiguous.category, '');
+  assert.equal(ambiguous.ambiguous, true);
+  assert.equal(ambiguous.confidence, 'low');
+  assert.equal(ambiguous.reason, 'Category unclear — please select manually.');
 });

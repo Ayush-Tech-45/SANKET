@@ -86,6 +86,8 @@ export function DashboardView({
               interfaceLanguage={interfaceLanguage}
               defaultOutputLanguage={settings.defaultOutputLanguage}
               autoDetectDefault={settings.autoDetectLanguage}
+              geminiConfigured={geminiConfigured}
+              preferOfflineSimulation={settings.preferOfflineSimulation}
               defaultLocation={settings.autoAttachLocation ? userProfile.region : ''}
               locationDraft={locationDraft}
               onConsumeLocationDraft={onConsumeLocationDraft}

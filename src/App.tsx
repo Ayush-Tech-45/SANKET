@@ -15,6 +15,7 @@ import {
   generateIncidentId,
   getCategoryLabel,
   getLanguageOption,
+  normalizeDetectedCategory,
 } from './utils/incidentLogic';
 import { Navbar } from './components/Navbar';
 import { LandingPage } from './components/LandingPage';
@@ -34,7 +35,7 @@ const STORAGE_KEYS = {
 
 const DEFAULT_SETTINGS: AppSettings = {
   interfaceLanguage: 'en',
-  defaultOutputLanguage: 'mr',
+  defaultOutputLanguage: 'en',
   autoDetectLanguage: true,
   speechRate: 1.0,
   autoAttachLocation: false,
@@ -46,7 +47,7 @@ const DEFAULT_PROFILE: UserProfile = {
   name: 'Guest Reporter',
   role: 'Citizen Reporter',
   region: 'Pune, Maharashtra',
-  preferredLanguage: 'mr',
+  preferredLanguage: 'en',
 };
 
 function getInitialView(): AppView {
@@ -281,6 +282,7 @@ export default function App() {
           additionalNotes: payload.additionalNotes,
           location: payload.location,
           category: getCategoryLabel(payload.category),
+          categoryManuallySelected: Boolean(payload.categoryManuallySelected),
           preferredLanguage: targetUserLang,
           preferredLanguageName: langOption.englishName,
           detectedLanguage: detectedLang,
@@ -418,9 +420,18 @@ export default function App() {
           ? raw.detectedLanguageCode
           : baseSim.detectedLanguage;
 
+      const resolvedDetectedCategoryRaw = normalizeDetectedCategory(raw.detectedCategory);
+      const finalCategory =
+        !payload.categoryManuallySelected &&
+        resolvedDetectedCategoryRaw !== 'uncertain' &&
+        resolvedDetectedCategoryRaw !== 'other'
+          ? resolvedDetectedCategoryRaw
+          : payload.category;
+
       const geminiAnalysis: IncidentAnalysis = {
         ...baseSim,
         id: generateIncidentId(seq),
+        category: finalCategory,
         title: String(raw.title || baseSim.title),
         detectedLanguage: resolvedDetectedCode,
         analysisMode: 'gemini',

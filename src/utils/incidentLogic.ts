@@ -1,4 +1,5 @@
 import type {
+  CategoryDetectionResult,
   ComposerPayload,
   IncidentAnalysis,
   IncidentCategory,
@@ -154,6 +155,186 @@ export function isRtlLanguage(code: SupportedLanguage): boolean {
 
 export function getCategoryLabel(category: IncidentCategory): string {
   return INCIDENT_CATEGORIES.find((c) => c.value === category)?.label ?? 'Community Incident';
+}
+
+export function normalizeDetectedCategory(raw: unknown): IncidentCategory | 'uncertain' {
+  if (typeof raw !== 'string') return 'uncertain';
+  const normalized = raw.trim().toLowerCase();
+  if (
+    normalized === 'flooding' ||
+    normalized === 'infrastructure' ||
+    normalized === 'utility' ||
+    normalized === 'weather' ||
+    normalized === 'medical' ||
+    normalized === 'fire' ||
+    normalized === 'other'
+  ) {
+    return normalized;
+  }
+  return 'uncertain';
+}
+
+interface CategoryRule {
+  category: Exclude<IncidentCategory, 'other'>;
+  strongPatterns: RegExp[];
+  moderatePatterns: RegExp[];
+}
+
+const CATEGORY_CLASSIFICATION_RULES: CategoryRule[] = [
+  {
+    category: 'fire',
+    strongPatterns: [
+      /\b(fire|wildfire|blaze|flames|engulfed|burning building|short[- ]circuit fire|gas leak fire|cylinder blast|smoke billowing|thick smoke)\b/i,
+      /(आग|अग्नि|धूर|धुआं|धुएँ|जल रहा|भड़की आग|स्फ़ोट)/,
+    ],
+    moderatePatterns: [
+      /\b(smoke|sparks|charred|ash|burn|burnt|arson|extinguish)\b/i,
+      /(चिंगारी|जळत|जाळ)/,
+    ],
+  },
+  {
+    category: 'medical',
+    strongPatterns: [
+      /\b(medical emergency|ambulance|unconscious|cardiac|heart attack|severe bleeding|bleeding heavily|injured person|casualt(y|ies)|vaccine storage|cold[- ]chain|primary health center|hospital emergency|patient critical)\b/i,
+      /(रुग्ण|दवाखाना|स्वास्थ्य केंद्र|वैक्सीन|अस्पताल|एम्बुलेंस|बेहोश|गंभीर घायल|वैद्यकीय)/,
+    ],
+    moderatePatterns: [
+      /\b(clinic|doctor|nurse|medicine|patient|fever|injury|injured|trauma|breathing difficulty|first aid)\b/i,
+      /(औषध|उपचार|डॉक्टर|घायल|जखमी|बीमार)/,
+    ],
+  },
+  {
+    category: 'flooding',
+    strongPatterns: [
+      /\b(flood|floods|flooding|flooded|flood\s+water|waterlogging|waterlogged|standing water|stagnant water|drain overflow|overflowing drain|storm drain|knee[- ]deep\s+(?:flood\s+)?water|ankle[- ]deep\s+(?:flood\s+)?water|waist[- ]deep|submerged road|underpass flooded)\b/i,
+      /(पाणी साचले|जलभराव|पानी भरा|बाढ़|पूर आला|तुंबले|नाल्याचे पाणी)/,
+    ],
+    moderatePatterns: [
+      /\b(water level|drainage|sewer|puddle|inundat(ed|ion)|underpass water|rainwater)\b/i,
+      /(पाणी|पानी|नाला|निचरा|जल स्तर)/,
+    ],
+  },
+  {
+    category: 'infrastructure',
+    strongPatterns: [
+      /\b(road accident|traffic accident|vehicle collision|head[- ]on collision|pile[- ]?up|overturned (truck|bus|car)|fallen tree|tree fell across|tree branch fell|bridge collapse|road collapse|sinkhole|road blocked|both lanes blocked|roadway obstruction|wall collapse)\b/i,
+      /(रस्ता बंद|झाड पडले|अपघात|सड़क बंद|दुर्घटना|हादसा|पुल टूटा|गड्ढा)/,
+    ],
+    moderatePatterns: [
+      /\b(accident|crash|collision|pothole|culvert|detour|barricade|traffic jam|blocked lane|cracked bridge|footpath)\b/i,
+      /(ट्रैफिक|वाहतूक|रस्ता|सड़क|फांदी|झाड)/,
+    ],
+  },
+  {
+    category: 'utility',
+    strongPatterns: [
+      /\b(power outage|power cut|blackout|no electricity|electricity out|transformer sparking|live wire|downed wire|snapped cable|overhead line|feeder isolation|water supply cut|broken water main|gas leak)\b/i,
+      /(वीज पुरवठा|वीज खंडित|बिजली नहीं|बिजली गुल|ट्रांसफॉर्मर|विद्युत तार|गैस रिसाव)/,
+    ],
+    moderatePatterns: [
+      /\b(electricity|transformer|power pole|generator|voltage|blackout|outage|pipeline|substation)\b/i,
+      /(वीज|बिजली|खंबा|खांब|जनरेटर|करंट)/,
+    ],
+  },
+  {
+    category: 'weather',
+    strongPatterns: [
+      /\b(cyclone|hailstorm|lightning strike|squall|gale wind|high wind gusts|tornado|heatwave|landslide warning|mudslide|severe storm)\b/i,
+      /(चक्रीवादळ|चक्रवात|ओलावृष्टि|आंधी|तूफान|वादळ|भूस्खलन)/,
+    ],
+    moderatePatterns: [
+      /\b(storm|heavy wind|gusts|gale|thunderstorm|hail|squally|heavy rainfall)\b/i,
+      /(पाऊस|बारिश|वारा|हवा|कोसळ)/,
+    ],
+  },
+];
+
+export function classifyIncidentCategory(input: {
+  text?: string;
+  additionalNotes?: string;
+  audioTranscript?: string;
+  hasUnanalyzedMedia?: boolean;
+}): CategoryDetectionResult {
+  const combined = [input.text ?? '', input.additionalNotes ?? '', input.audioTranscript ?? '']
+    .join(' ')
+    .trim();
+
+  if (!combined && !input.hasUnanalyzedMedia) {
+    return {
+      category: '',
+      confidence: 'low',
+      ambiguous: false,
+      source: 'idle',
+      reason: '',
+    };
+  }
+
+  if (combined.length < 6 && !input.hasUnanalyzedMedia) {
+    return {
+      category: '',
+      confidence: 'low',
+      ambiguous: false,
+      source: 'idle',
+      reason: '',
+    };
+  }
+
+  const scores = CATEGORY_CLASSIFICATION_RULES.map((rule) => {
+    let score = 0;
+    for (const pattern of rule.strongPatterns) {
+      if (pattern.test(combined)) score += 2;
+    }
+    for (const pattern of rule.moderatePatterns) {
+      if (pattern.test(combined)) score += 1;
+    }
+    return { category: rule.category, score };
+  }).sort((a, b) => b.score - a.score);
+
+  const top = scores[0];
+  const runnerUp = scores[1];
+
+  if (!top || top.score === 0) {
+    return {
+      category: '',
+      confidence: 'low',
+      ambiguous: combined.length >= 10 || Boolean(input.hasUnanalyzedMedia),
+      source: 'heuristic',
+      reason: 'Category unclear — please select manually.',
+    };
+  }
+
+  // Avoid forcing a category on a weak tie (e.g., 1 moderate match in two different categories)
+  if (top.score === 1 && runnerUp && runnerUp.score === 1) {
+    return {
+      category: '',
+      confidence: 'low',
+      ambiguous: true,
+      source: 'heuristic',
+      reason: 'Category unclear — please select manually.',
+    };
+  }
+
+  if (top.score === 1) {
+    // Single weak/ambiguous match — don't guess blindly
+    return {
+      category: '',
+      confidence: 'low',
+      ambiguous: true,
+      source: 'heuristic',
+      reason: 'Category unclear — please select manually.',
+    };
+  }
+
+  const confidence: CategoryDetectionResult['confidence'] =
+    top.score >= 3 || (runnerUp ? top.score - runnerUp.score >= 2 : true) ? 'high' : 'medium';
+
+  return {
+    category: top.category,
+    confidence,
+    ambiguous: false,
+    source: 'heuristic',
+    reason: 'AI Suggested Category',
+  };
 }
 
 export function detectLanguageFromText(text: string): SupportedLanguage {

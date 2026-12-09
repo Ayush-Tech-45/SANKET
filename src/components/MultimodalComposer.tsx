@@ -10,6 +10,7 @@ import {
   Mic,
   Paperclip,
   RotateCcw,
+  Sparkles,
   Square,
   Trash2,
   Upload,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import type {
   AudioEvidenceInput,
+  CategoryDetectionResult,
   ComposerPayload,
   ImageEvidenceInput,
   IncidentCategory,
@@ -27,20 +29,33 @@ import type {
 } from '../types/sanket';
 import {
   INCIDENT_CATEGORIES,
+  classifyIncidentCategory,
   detectLanguageFromText,
   formatDuration,
   getLanguageOption,
   getUiLabels,
   isRtlLanguage,
+  normalizeDetectedCategory,
   validateComposerInput,
 } from '../utils/incidentLogic';
 import { SAMPLE_COMPOSER_SCENARIOS } from '../data/seedData';
 import { LanguageSelector } from './LanguageSelector';
+import { FileSourceModal } from './FileSourceModal';
+import type { DriveMediaKind } from '../utils/googleDriveHelpers';
+import {
+  disconnectGoogleDriveAccount,
+  getGoogleDriveAuthStatus,
+  pickAndDownloadFromGoogleDrive,
+  subscribeGoogleDriveAuth,
+  type GoogleDriveAuthStatus,
+} from '../utils/googleDrive';
 
 interface MultimodalComposerProps {
   interfaceLanguage: SupportedLanguage;
   defaultOutputLanguage: SupportedLanguage;
   autoDetectDefault: boolean;
+  geminiConfigured?: boolean | null;
+  preferOfflineSimulation?: boolean;
   defaultLocation?: string;
   locationDraft?: string;
   onConsumeLocationDraft?: () => void;
@@ -209,6 +224,8 @@ export function MultimodalComposer({
   interfaceLanguage,
   defaultOutputLanguage,
   autoDetectDefault,
+  geminiConfigured = null,
+  preferOfflineSimulation = false,
   defaultLocation = '',
   locationDraft = '',
   onConsumeLocationDraft,
@@ -226,7 +243,17 @@ export function MultimodalComposer({
   const [coordinates, setCoordinates] = useState<{ lat: number; lng: number } | undefined>(
     undefined,
   );
-  const [category, setCategory] = useState<IncidentCategory>('flooding');
+  const [category, setCategory] = useState<IncidentCategory | ''>('');
+  const [isCategoryManuallyOverridden, setIsCategoryManuallyOverridden] = useState(false);
+  const [isDetectingCategory, setIsDetectingCategory] = useState(false);
+  const [reDetectNonce, setReDetectNonce] = useState(0);
+  const [categoryDetection, setCategoryDetection] = useState<CategoryDetectionResult>({
+    category: '',
+    confidence: 'low',
+    ambiguous: false,
+    source: 'idle',
+    reason: '',
+  });
   const [preferredLanguage, setPreferredLanguage] =
     useState<SupportedLanguage>(defaultOutputLanguage);
   const [autoDetectLanguage, setAutoDetectLanguage] = useState(autoDetectDefault);
@@ -259,9 +286,20 @@ export function MultimodalComposer({
   const videoChunksRef = useRef<BlobPart[]>([]);
   const videoTimerRef = useRef<number | null>(null);
 
-  // Track unsubmitted blob URLs for clean revocation without breaking submitted report history
+  // Track unsubmitted blob URLs & file-source modal state
   const activeSampleRef = useRef<string | null>(null);
   const submittedUrlsRef = useRef<Set<string>>(new Set());
+  const classifyAbortRef = useRef<AbortController | null>(null);
+  const lastClassifiedSigRef = useRef<string>('');
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
+  const [fileSourceKind, setFileSourceKind] = useState<DriveMediaKind | null>(null);
+  const [driveAuthStatus, setDriveAuthStatus] = useState<GoogleDriveAuthStatus>(() =>
+    getGoogleDriveAuthStatus(),
+  );
+  const [isDriveBusy, setIsDriveBusy] = useState(false);
+  const [driveModalError, setDriveModalError] = useState('');
 
   // Location & Validation state
   const [isLocating, setIsLocating] = useState(false);
@@ -297,9 +335,238 @@ export function MultimodalComposer({
   }, [defaultLocation, location, locationDraft]);
 
   useEffect(() => {
+    return subscribeGoogleDriveAuth(setDriveAuthStatus);
+  }, []);
+
+  useEffect(() => {
+    if (isCategoryManuallyOverridden) {
+      setIsDetectingCategory(false);
+      return;
+    }
+
+    const trimmedText = text.trim();
+    const trimmedNotes = additionalNotes.trim();
+    const audioHint = audio?.sampleTranscriptHint || audio?.sampleTranscriptEnglish || '';
+    const hasMedia = Boolean(audio || images.length > 0 || video);
+
+    if (!trimmedText && !trimmedNotes && !audioHint && !hasMedia) {
+      classifyAbortRef.current?.abort();
+      lastClassifiedSigRef.current = '';
+      setIsDetectingCategory(false);
+      setCategory('');
+      setCategoryDetection({
+        category: '',
+        confidence: 'low',
+        ambiguous: false,
+        source: 'idle',
+        reason: '',
+      });
+      return;
+    }
+
+    const heuristic = classifyIncidentCategory({
+      text: trimmedText,
+      additionalNotes: trimmedNotes,
+      audioTranscript: audioHint,
+      hasUnanalyzedMedia: hasMedia,
+    });
+
+    if (heuristic.category && !heuristic.ambiguous) {
+      setCategory(heuristic.category);
+      setCategoryDetection(heuristic);
+    } else if (!hasMedia) {
+      if (heuristic.ambiguous) {
+        setCategory('');
+        setCategoryDetection(heuristic);
+      } else {
+        setCategory('');
+        setCategoryDetection({
+          category: '',
+          confidence: 'low',
+          ambiguous: false,
+          source: 'idle',
+          reason: '',
+        });
+      }
+    } else if (preferOfflineSimulation || geminiConfigured === false) {
+      setCategory('');
+      setCategoryDetection({
+        category: '',
+        confidence: 'low',
+        ambiguous: true,
+        source: 'heuristic',
+        reason: 'Category unclear — please select manually.',
+      });
+    }
+
+    const canCallGeminiClassify =
+      geminiConfigured === true &&
+      !preferOfflineSimulation &&
+      (trimmedText.length >= 12 || trimmedNotes.length >= 12 || hasMedia);
+
+    if (!canCallGeminiClassify) {
+      setIsDetectingCategory(false);
+      return;
+    }
+
+    const mediaSig = [
+      audio
+        ? `a:${audio.name}:${audio.base64Data?.length ?? 0}:${audioHint}`
+        : '',
+      images.map((img) => `i:${img.id}:${img.base64Data?.length ?? 0}`).join(','),
+      video
+        ? `v:${video.name}:${video.base64Data?.length ?? 0}:${video.sampledFrames?.length ?? 0}`
+        : '',
+    ].join('|');
+    const fullSig = `${trimmedText}::${trimmedNotes}::${mediaSig}`;
+
+    if (fullSig === lastClassifiedSigRef.current) {
+      setIsDetectingCategory(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsDetectingCategory(false);
+
+    const debounceId = window.setTimeout(async () => {
+      classifyAbortRef.current?.abort();
+      const controller = new AbortController();
+      classifyAbortRef.current = controller;
+      setIsDetectingCategory(true);
+
+      try {
+        const inlineImages = images
+          .filter((img) => Boolean(img.base64Data))
+          .slice(0, 2)
+          .map((img) => ({
+            name: img.name,
+            mimeType: img.mimeType,
+            base64Data: img.base64Data,
+          }));
+
+        const res = await fetch('/api/classify-category', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            text: trimmedText,
+            additionalNotes: trimmedNotes,
+            images: inlineImages,
+            audio: audio
+              ? {
+                  name: audio.name,
+                  mimeType: audio.mimeType,
+                  base64Data: audio.base64Data,
+                  durationSec: audio.durationSec,
+                  sampleTranscriptHint: audioHint || undefined,
+                }
+              : null,
+            video:
+              video && (video.base64Data || (video.sampledFrames?.length ?? 0) > 0)
+                ? {
+                    name: video.name,
+                    mimeType: video.mimeType,
+                    durationSec: video.durationSec,
+                    base64Data: video.base64Data,
+                    sampledFrames: video.sampledFrames?.slice(0, 2),
+                  }
+                : null,
+          }),
+        });
+
+        if (cancelled) return;
+        const data = (await res.json()) as {
+          mode?: string;
+          category?: string;
+          confidence?: 'high' | 'medium' | 'low';
+          ambiguous?: boolean;
+          reason?: string;
+        };
+
+        lastClassifiedSigRef.current = fullSig;
+
+        if (!res.ok || data.mode !== 'gemini') {
+          if (hasMedia && !heuristic.category) {
+            setCategory('');
+            setCategoryDetection({
+              category: '',
+              confidence: 'low',
+              ambiguous: true,
+              source: 'heuristic',
+              reason: 'Category unclear — please select manually.',
+            });
+          }
+          setIsDetectingCategory(false);
+          return;
+        }
+
+        const normalized = normalizeDetectedCategory(data.category);
+        if (data.ambiguous || normalized === 'uncertain') {
+          // If clear high-confidence text match was already present, keep it unless text itself was uncertain
+          if (heuristic.confidence === 'high' && heuristic.category && !hasMedia) {
+            setCategory(heuristic.category);
+            setCategoryDetection(heuristic);
+          } else {
+            setCategory('');
+            setCategoryDetection({
+              category: '',
+              confidence: 'low',
+              ambiguous: true,
+              source: 'gemini',
+              reason: 'Category unclear — please select manually.',
+            });
+          }
+        } else {
+          setCategory(normalized);
+          setCategoryDetection({
+            category: normalized,
+            confidence: data.confidence ?? 'medium',
+            ambiguous: false,
+            source: 'gemini',
+            reason: 'AI Suggested Category',
+          });
+        }
+        setIsDetectingCategory(false);
+      } catch {
+        if (!cancelled) {
+          setIsDetectingCategory(false);
+          if (hasMedia && !heuristic.category) {
+            setCategory('');
+            setCategoryDetection({
+              category: '',
+              confidence: 'low',
+              ambiguous: true,
+              source: 'heuristic',
+              reason: 'Category unclear — please select manually.',
+            });
+          }
+        }
+      }
+    }, 900);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(debounceId);
+      classifyAbortRef.current?.abort();
+      setIsDetectingCategory(false);
+    };
+  }, [
+    text,
+    additionalNotes,
+    audio,
+    images,
+    video,
+    isCategoryManuallyOverridden,
+    geminiConfigured,
+    preferOfflineSimulation,
+    reDetectNonce,
+  ]);
+
+  useEffect(() => {
     return () => {
       if (audioTimerRef.current) window.clearInterval(audioTimerRef.current);
       if (videoTimerRef.current) window.clearInterval(videoTimerRef.current);
+      classifyAbortRef.current?.abort();
       audioStreamRef.current?.getTracks().forEach((t) => t.stop());
       videoStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
@@ -392,12 +659,11 @@ export function MultimodalComposer({
     }
   };
 
-  const handleAudioUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const processAudioFile = async (
+    file: File,
+    origin: 'local' | 'google-drive' = 'local',
+  ) => {
     setAudioError('');
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
     const effectiveMime = file.type || inferMimeFromExtension(file.name, 'audio');
     if (!effectiveMime.startsWith('audio/')) {
       setAudioError('Please select a valid audio file (MP3, WAV, M4A, OGG, or WebM).');
@@ -423,6 +689,7 @@ export function MultimodalComposer({
           source: 'uploaded',
           base64Data,
           inlineLimitExceeded,
+          origin,
         };
       });
     };
@@ -436,7 +703,7 @@ export function MultimodalComposer({
         inlineLimitExceeded ? 'warning' : 'success',
         inlineLimitExceeded
           ? `Audio "${file.name}" attached (exceeds 4.5 MB live AI inline transfer limit).`
-          : `Audio "${file.name}" attached.`,
+          : `Audio "${file.name}" attached${origin === 'google-drive' ? ' from Google Drive' : ''}.`,
       );
     };
     probe.onerror = () => {
@@ -444,7 +711,17 @@ export function MultimodalComposer({
     };
   };
 
-  const processImageFiles = async (fileList: FileList | File[]) => {
+  const handleAudioUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await processAudioFile(file, 'local');
+  };
+
+  const processImageFiles = async (
+    fileList: FileList | File[],
+    origin: 'local' | 'google-drive' = 'local',
+  ) => {
     setImageError('');
     const incoming = Array.from(fileList);
     const accepted: ImageEvidenceInput[] = [];
@@ -475,6 +752,7 @@ export function MultimodalComposer({
         mimeType: effectiveMime,
         base64Data,
         inlineLimitExceeded,
+        origin,
       });
     }
 
@@ -493,7 +771,7 @@ export function MultimodalComposer({
       } else {
         onNotify(
           'success',
-          `Added ${accepted.length} image${accepted.length > 1 ? 's' : ''} to report.`,
+          `Added ${accepted.length} image${accepted.length > 1 ? 's' : ''}${origin === 'google-drive' ? ' from Google Drive' : ''} to report.`,
         );
       }
     }
@@ -534,6 +812,7 @@ export function MultimodalComposer({
     mimeType: string,
     source: 'recorded' | 'uploaded',
     fallbackDurationSec?: number,
+    origin: 'local' | 'google-drive' = 'local',
   ) => {
     const url = URL.createObjectURL(blobOrFile);
     setIsProcessingVideo(true);
@@ -565,6 +844,7 @@ export function MultimodalComposer({
           source,
           base64Data,
           sampledFrames: extracted.sampledFrames,
+          origin,
         };
       });
       setIsProcessingVideo(false);
@@ -579,7 +859,7 @@ export function MultimodalComposer({
           'success',
           source === 'recorded'
             ? 'Camera video clip captured for multimodal analysis.'
-            : `Video "${name}" attached for multimodal analysis.`,
+            : `Video "${name}" attached${origin === 'google-drive' ? ' from Google Drive' : ''} for multimodal analysis.`,
         );
       }
     } catch {
@@ -620,6 +900,7 @@ export function MultimodalComposer({
         mimeType,
         'recorded',
         Math.max(1, seconds),
+        'local',
       );
     };
 
@@ -632,12 +913,11 @@ export function MultimodalComposer({
     }
   };
 
-  const handleVideoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const processVideoFile = (
+    file: File,
+    origin: 'local' | 'google-drive' = 'local',
+  ) => {
     setVideoError('');
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
     const effectiveMime = file.type || inferMimeFromExtension(file.name, 'video');
     const allowedTypes = ['video/mp4', 'video/webm', 'video/quicktime'];
     if (!allowedTypes.includes(effectiveMime) && !effectiveMime.startsWith('video/')) {
@@ -649,7 +929,72 @@ export function MultimodalComposer({
       return;
     }
 
-    void finalizeAttachedVideo(file, file.name, effectiveMime, 'uploaded');
+    void finalizeAttachedVideo(file, file.name, effectiveMime, 'uploaded', undefined, origin);
+  };
+
+  const handleVideoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    processVideoFile(file, 'local');
+  };
+
+  const handleOpenFileSource = (kind: DriveMediaKind) => {
+    setDriveModalError('');
+    setFileSourceKind(kind);
+  };
+
+  const handleChooseLocalDevice = () => {
+    const kind = fileSourceKind;
+    setFileSourceKind(null);
+    if (kind === 'image') imageInputRef.current?.click();
+    else if (kind === 'audio') audioInputRef.current?.click();
+    else if (kind === 'video') videoInputRef.current?.click();
+  };
+
+  const handleChooseGoogleDrive = async () => {
+    const kind = fileSourceKind;
+    if (!kind) return;
+    setDriveModalError('');
+    setIsDriveBusy(true);
+    try {
+      const outcome = await pickAndDownloadFromGoogleDrive(kind);
+      setDriveAuthStatus(getGoogleDriveAuthStatus());
+
+      if (outcome.cancelled) {
+        setIsDriveBusy(false);
+        return;
+      }
+
+      if (outcome.errors.length > 0 && outcome.files.length === 0) {
+        setDriveModalError(outcome.errors[0]);
+        setIsDriveBusy(false);
+        return;
+      }
+
+      setFileSourceKind(null);
+      setIsDriveBusy(false);
+
+      if (kind === 'image' && outcome.files.length > 0) {
+        await processImageFiles(outcome.files, 'google-drive');
+      } else if (kind === 'audio' && outcome.files[0]) {
+        await processAudioFile(outcome.files[0], 'google-drive');
+      } else if (kind === 'video' && outcome.files[0]) {
+        processVideoFile(outcome.files[0], 'google-drive');
+      }
+
+      if (outcome.errors.length > 0) {
+        onNotify('warning', outcome.errors[0]);
+      }
+    } catch (err) {
+      setIsDriveBusy(false);
+      setDriveAuthStatus(getGoogleDriveAuthStatus());
+      setDriveModalError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to connect to Google Drive. Check your connection or use Local Device.',
+      );
+    }
   };
 
   const handleDetectLocation = () => {
@@ -690,8 +1035,17 @@ export function MultimodalComposer({
     setText(found.payload.text ?? '');
     setAdditionalNotes(found.payload.additionalNotes ?? '');
     setLocation(found.payload.location ?? '');
-    setCategory(found.payload.category ?? 'flooding');
-    setPreferredLanguage(found.payload.preferredLanguage ?? 'en');
+    setIsCategoryManuallyOverridden(false);
+    lastClassifiedSigRef.current = '';
+    setCategory(found.payload.category ?? 'other');
+    setCategoryDetection({
+      category: found.payload.category ?? 'other',
+      confidence: 'high',
+      ambiguous: false,
+      source: 'heuristic',
+      reason: 'AI Suggested Category',
+    });
+    setPreferredLanguage(found.payload.preferredLanguage ?? defaultOutputLanguage);
     setAutoDetectLanguage(found.payload.autoDetectLanguage ?? true);
 
     images.forEach((img) => safeRevokeBlobUrl(img.url));
@@ -749,11 +1103,23 @@ export function MultimodalComposer({
 
   const handleResetAll = () => {
     activeSampleRef.current = null;
+    classifyAbortRef.current?.abort();
+    lastClassifiedSigRef.current = '';
     setActiveSampleId(null);
     setText('');
     setAdditionalNotes('');
     setLocation('');
     setCoordinates(undefined);
+    setIsCategoryManuallyOverridden(false);
+    setCategory('');
+    setCategoryDetection({
+      category: '',
+      confidence: 'low',
+      ambiguous: false,
+      source: 'idle',
+      reason: '',
+    });
+    setPreferredLanguage(defaultOutputLanguage);
     images.forEach((img) => safeRevokeBlobUrl(img.url));
     safeRevokeBlobUrl(audio?.url);
     safeRevokeBlobUrl(video?.url);
@@ -777,12 +1143,14 @@ export function MultimodalComposer({
       return;
     }
 
+    const resolvedCategory: IncidentCategory = category || 'other';
     const payload: ComposerPayload = {
       text,
       additionalNotes,
       location,
       coordinates,
-      category,
+      category: resolvedCategory,
+      categoryManuallySelected: isCategoryManuallyOverridden,
       preferredLanguage,
       autoDetectLanguage,
       audio,
@@ -982,31 +1350,56 @@ export function MultimodalComposer({
             </button>
           )}
 
-          <label className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-lg border border-[#DEDCD2] bg-[#F3F0E8]/60 px-3 py-2 text-xs font-medium text-[#292D29] transition-colors hover:border-[#35483D] hover:bg-[#FAF9F5]">
+          {/* Hidden native inputs triggered via Choose File Source -> Browse Local Device */}
+          <input
+            ref={audioInputRef}
+            type="file"
+            accept="audio/*"
+            onChange={handleAudioUpload}
+            className="sr-only"
+            tabIndex={-1}
+            aria-hidden="true"
+          />
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            onChange={(e) => {
+              if (e.target.files?.length) processImageFiles(e.target.files, 'local');
+              e.target.value = '';
+            }}
+            className="sr-only"
+            tabIndex={-1}
+            aria-hidden="true"
+          />
+          <input
+            ref={videoInputRef}
+            type="file"
+            accept="video/mp4,video/webm,video/quicktime,video/*"
+            onChange={handleVideoUpload}
+            className="sr-only"
+            tabIndex={-1}
+            aria-hidden="true"
+          />
+
+          <button
+            type="button"
+            onClick={() => handleOpenFileSource('audio')}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#DEDCD2] bg-[#F3F0E8]/60 px-3 py-2 text-xs font-medium text-[#292D29] transition-colors hover:border-[#35483D] hover:bg-[#FAF9F5]"
+          >
             <Upload className="h-3.5 w-3.5 text-[#35483D]" aria-hidden="true" />
             <span>Upload Audio</span>
-            <input
-              type="file"
-              accept="audio/*"
-              onChange={handleAudioUpload}
-              className="sr-only"
-            />
-          </label>
+          </button>
 
-          <label className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-lg border border-[#DEDCD2] bg-[#F3F0E8]/60 px-3 py-2 text-xs font-medium text-[#292D29] transition-colors hover:border-[#35483D] hover:bg-[#FAF9F5]">
+          <button
+            type="button"
+            onClick={() => handleOpenFileSource('image')}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#DEDCD2] bg-[#F3F0E8]/60 px-3 py-2 text-xs font-medium text-[#292D29] transition-colors hover:border-[#35483D] hover:bg-[#FAF9F5]"
+          >
             <ImagePlus className="h-3.5 w-3.5 text-[#35483D]" aria-hidden="true" />
             <span>Add Photos</span>
-            <input
-              type="file"
-              accept="image/*"
-              multiple
-              onChange={(e) => {
-                if (e.target.files?.length) processImageFiles(e.target.files);
-                e.target.value = '';
-              }}
-              className="sr-only"
-            />
-          </label>
+          </button>
 
           {!isCameraOpen ? (
             <button
@@ -1039,23 +1432,21 @@ export function MultimodalComposer({
             </button>
           )}
 
-          <label className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-lg border border-[#DEDCD2] bg-[#F3F0E8]/60 px-3 py-2 text-xs font-medium text-[#292D29] transition-colors hover:border-[#35483D] hover:bg-[#FAF9F5]">
+          <button
+            type="button"
+            onClick={() => handleOpenFileSource('video')}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#DEDCD2] bg-[#F3F0E8]/60 px-3 py-2 text-xs font-medium text-[#292D29] transition-colors hover:border-[#35483D] hover:bg-[#FAF9F5]"
+          >
             <Video className="h-3.5 w-3.5 text-[#35483D]" aria-hidden="true" />
             <span>Upload Video</span>
-            <input
-              type="file"
-              accept="video/mp4,video/webm,video/quicktime,video/*"
-              onChange={handleVideoUpload}
-              className="sr-only"
-            />
-          </label>
+          </button>
         </div>
 
         <span className="inline-flex items-center gap-1.5 text-xs text-[#292D29]/65">
           <Paperclip className="h-3.5 w-3.5 text-[#35483D]" aria-hidden="true" />
           <span className="tabular-nums">
             {attachmentCount === 0
-              ? 'Drag photos anywhere · Video MP4/WebM/MOV ≤50MB'
+              ? 'Local Device or Google Drive · Drag photos anywhere'
               : `${attachmentCount} attachment${attachmentCount > 1 ? 's' : ''} ready`}
           </span>
         </span>
@@ -1124,6 +1515,11 @@ export function MultimodalComposer({
                     <span className="font-mono-tabular text-[#292D29]/60">
                       {formatDuration(audio.durationSec)}
                     </span>
+                    {audio.origin === 'google-drive' && (
+                      <span className="text-[11px] font-medium text-[#35483D]">
+                        · Google Drive
+                      </span>
+                    )}
                   </div>
                   {audio.url ? (
                     <audio controls src={audio.url} className="mt-1.5 h-8 w-full max-w-sm" />
@@ -1185,6 +1581,7 @@ export function MultimodalComposer({
                         </p>
                         <p className="font-mono-tabular text-[11px] text-[#292D29]/60">
                           {Math.max(1, Math.round(img.sizeBytes / 1024))} KB
+                          {img.origin === 'google-drive' ? ' · Google Drive' : ''}
                           {img.inlineLimitExceeded ? ' · >3.5MB preview only' : ''}
                         </p>
                       </div>
@@ -1256,6 +1653,7 @@ export function MultimodalComposer({
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="truncate font-medium text-[#292D29]">
                   {video.name} · <span className="font-mono-tabular">{formatDuration(video.durationSec)}</span>
+                  {video.origin === 'google-drive' ? ' · Google Drive' : ''}
                   {video.sampledFrames && video.sampledFrames.length > 0
                     ? ` · ${video.sampledFrames.length} keyframes ready`
                     : ''}
@@ -1330,15 +1728,73 @@ export function MultimodalComposer({
         </div>
 
         <div>
-          <label htmlFor="incident-category" className="block text-xs font-medium text-[#292D29]">
-            Incident Category
-          </label>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="incident-category" className="block text-xs font-medium text-[#292D29]">
+              Incident Category
+            </label>
+            {categoryDetection.source === 'manual' ? (
+              <span className="inline-flex items-center gap-2 text-[11px] text-[#292D29]/65">
+                <span>Manual selection</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsCategoryManuallyOverridden(false);
+                    lastClassifiedSigRef.current = '';
+                    setReDetectNonce((n) => n + 1);
+                  }}
+                  className="font-medium text-[#35483D] underline underline-offset-2 hover:text-[#292D29]"
+                >
+                  Auto-detect
+                </button>
+              </span>
+            ) : !categoryDetection.ambiguous &&
+              category &&
+              (categoryDetection.source === 'heuristic' || categoryDetection.source === 'gemini') ? (
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#35483D]">
+                <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>AI Suggested Category</span>
+                {isDetectingCategory && (
+                  <Loader2 className="h-3 w-3 animate-spin text-[#35483D]/70" aria-label="Refining category" />
+                )}
+              </span>
+            ) : categoryDetection.ambiguous ? (
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#B54708]">
+                <span>Category unclear — please select manually.</span>
+                {isDetectingCategory && (
+                  <Loader2 className="h-3 w-3 animate-spin text-[#35483D]/70" aria-label="Refining category" />
+                )}
+              </span>
+            ) : isDetectingCategory ? (
+              <span className="inline-flex items-center gap-1 text-[11px] text-[#292D29]/65">
+                <Loader2 className="h-3 w-3 animate-spin text-[#35483D]" aria-hidden="true" />
+                <span>Detecting category...</span>
+              </span>
+            ) : null}
+          </div>
           <select
             id="incident-category"
             value={category}
-            onChange={(e) => setCategory(e.target.value as IncidentCategory)}
+            onChange={(e) => {
+              const val = e.target.value as IncidentCategory | '';
+              setCategory(val);
+              if (!val) {
+                setIsCategoryManuallyOverridden(false);
+                lastClassifiedSigRef.current = '';
+                setReDetectNonce((n) => n + 1);
+              } else {
+                setIsCategoryManuallyOverridden(true);
+                setCategoryDetection({
+                  category: val,
+                  confidence: 'high',
+                  ambiguous: false,
+                  source: 'manual',
+                  reason: 'Manual selection',
+                });
+              }
+            }}
             className="mt-1.5 w-full rounded-lg border border-[#DEDCD2] bg-[#F3F0E8]/55 px-3 py-2.5 text-sm text-[#292D29] focus:border-[#35483D] focus:bg-[#FAF9F5] focus:outline-none"
           >
+            <option value="">Select category (auto-detected from inputs)...</option>
             {INCIDENT_CATEGORIES.map((cat) => (
               <option key={cat.value} value={cat.value}>
                 {cat.label}
@@ -1433,6 +1889,26 @@ export function MultimodalComposer({
           )}
         </button>
       </div>
+
+      <FileSourceModal
+        open={fileSourceKind !== null}
+        mediaKind={fileSourceKind ?? 'image'}
+        authStatus={driveAuthStatus}
+        isBusy={isDriveBusy}
+        errorMessage={driveModalError}
+        onClose={() => {
+          setFileSourceKind(null);
+          setDriveModalError('');
+        }}
+        onSelectLocal={handleChooseLocalDevice}
+        onSelectGoogleDrive={handleChooseGoogleDrive}
+        onDisconnectGoogle={async () => {
+          await disconnectGoogleDriveAccount();
+          setDriveAuthStatus(getGoogleDriveAuthStatus());
+          setDriveModalError('');
+          onNotify('info', 'Disconnected Google Drive session.');
+        }}
+      />
     </form>
   );
 }

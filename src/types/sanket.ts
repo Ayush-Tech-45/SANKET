@@ -61,6 +61,7 @@ export interface ImageEvidenceInput {
   mimeType: string;
   base64Data?: string;
   inlineLimitExceeded?: boolean;
+  origin?: 'local' | 'google-drive';
 }
 
 export interface AudioEvidenceInput {
@@ -73,6 +74,7 @@ export interface AudioEvidenceInput {
   sampleTranscriptEnglish?: string;
   base64Data?: string;
   inlineLimitExceeded?: boolean;
+  origin?: 'local' | 'google-drive';
 }
 
 export interface VideoSampledFrame {
@@ -90,6 +92,7 @@ export interface VideoEvidenceInput {
   source: 'recorded' | 'uploaded';
   base64Data?: string;
   sampledFrames?: VideoSampledFrame[];
+  origin?: 'local' | 'google-drive';
 }
 
 export interface MultimodalEvidence {
@@ -165,6 +168,16 @@ export interface IncidentAnalysis {
   englishResult: LocalizedAnalysisContent;
 }
 
+export type CategoryConfidence = 'high' | 'medium' | 'low';
+
+export interface CategoryDetectionResult {
+  category: IncidentCategory | '';
+  confidence: CategoryConfidence;
+  ambiguous: boolean;
+  source: 'heuristic' | 'gemini' | 'manual' | 'idle';
+  reason: string;
+}
+
 export interface OfficialAlert {
   id: string;
   title: string;
@@ -191,6 +204,7 @@ export interface ComposerPayload {
   location: string;
   coordinates?: { lat: number; lng: number };
   category: IncidentCategory;
+  categoryManuallySelected?: boolean;
   preferredLanguage: SupportedLanguage;
   autoDetectLanguage: boolean;
   audio?: AudioEvidenceInput | null;
